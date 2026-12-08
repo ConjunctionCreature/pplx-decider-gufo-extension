@@ -6,7 +6,8 @@
 
 namespace gufo::models::pplx_decider {
 
-// A pplx-decider 27B protocol 4 GGUF file with noncausal attention.
+// A pplx-decider-v1.3 or pplx-decider-flash-v1.3 GGUF file: the joint-chunked-readout-v1
+// protocol, noncausal attention.
 [[nodiscard]] bool Probe(std::string_view model_root);
 [[nodiscard]] bool Resolve(std::string_view model_root, std::string* error);
 

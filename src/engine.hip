@@ -603,8 +603,7 @@ struct Engine::Impl {
       throw std::runtime_error(
           name + " is stored as " +
           std::string(gufo::core::ToString(info.type)) +
-          "; this extension reads Q4_K, Q5_K, Q6_K, Q8_0 and BF16 weights "
-          "(files from Q4_K_M to BF16)");
+          "; this extension reads Q4_K, Q5_K, Q6_K, Q8_0 and BF16 weights");
     Weight w{info.type, Allocate(info.size_bytes)};
     std::string error;
     if (!upload->CopyMapped(info.data, info.size_bytes, w.data, &error))

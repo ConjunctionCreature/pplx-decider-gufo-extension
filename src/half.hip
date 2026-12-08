@@ -5,7 +5,7 @@
 // layouts come from src/families/qwen/hip_common/quant_ops.hpp at the same
 // revision; Gufo derives them from ggml-org/llama.cpp (MIT). Weights are
 // scaled in FP32, rounded to FP16, multiplied by FP16 inputs and summed in
-// FP32. Copied, not called, so a Gufo update cannot change these numbers.
+// FP32.
 // SubBytes, RowBytes and the 16-byte loads are rewritten, not copied.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

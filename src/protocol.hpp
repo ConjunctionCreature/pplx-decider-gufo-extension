@@ -9,7 +9,8 @@
 #include <vector>
 
 // Prompt text and answers of pplx-decider protocol 4.
-// Follows source/src/pplx_decider/protocol.py of the checkpoint.
+// Follows src/pplx_decider/protocol.py in the source/ folder of Perplexity's
+// Hugging Face checkpoint.
 namespace gufo::models::pplx_decider {
 
 inline constexpr std::string_view kMarker = "<|fim_suffix|>";

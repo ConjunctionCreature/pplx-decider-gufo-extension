@@ -1,3 +1,2 @@
-# Left out of the GitHub copy: publish-release honours export-ignore.
-# Model cards and weight lists; they go to Hugging Face, not GitHub.
+# Model cards and weight lists for Hugging Face; left out of release archives.
 /publish/ export-ignore

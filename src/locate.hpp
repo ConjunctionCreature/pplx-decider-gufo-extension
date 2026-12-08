@@ -14,7 +14,8 @@
 #include <vector>
 
 // "locate" questions: verbatim spans of the state.
-// Follows source/src/pplx_decider/locate.py of the checkpoint.
+// Follows src/pplx_decider/locate.py in the source/ folder of Perplexity's
+// Hugging Face checkpoint.
 namespace gufo::models::pplx_decider {
 
 struct LocateRequest {

@@ -31,8 +31,8 @@
 namespace gufo::models::pplx_decider::vision_copy {
 namespace {
 using Bf16 = hip_bfloat16;
-// The two vision towers this copy runs: the 27B's (1152 wide, heads of 72)
-// and Flash's (1024 wide, heads of 64). Both have 16 heads.
+// The vision tower this copy runs: Flash's (1024 wide, 16 heads of 64). The
+// 27B's uses gufo's own encoder.
 constexpr unsigned kHeads = 16;
 constexpr unsigned kPatchDim = 3 * 2 * 16 * 16;
 constexpr unsigned kThreads = 256;
@@ -438,9 +438,9 @@ struct Encoder::Impl {
     ffn = size("clip.vision.feed_forward_length");
     blocks = size("clip.vision.block_count");
     heads = size("clip.vision.attention.head_count");
-    // Only the two compiled shapes. A head of 72 or 64; ffn and blocks are
-    // free, but every tensor below must match them.
-    if (heads != kHeads || (hidden != 1152 && hidden != 1024) || ffn == 0 ||
+    // Only the compiled shape, a head of 64; ffn and blocks are free, but
+    // every tensor below must match them.
+    if (heads != kHeads || hidden != 1024 || ffn == 0 ||
         blocks == 0)
       throw std::invalid_argument("unsupported Qwen vision size");
     const unsigned kHidden = hidden, kFfn = ffn, kMergeHidden = hidden * 4;
@@ -560,7 +560,7 @@ struct Encoder::Impl {
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
     lt = std::make_unique<HipblasLtGemm>(
-        HipblasLtGemmOptions{.ignore_environment = true});
+        HipblasLtGemmOptions{});
     PinnedUpload upload(stream);
     for (const auto& tensor : reader->GetTensors()) {
       if (tensor.name == "v.patch_embd.weight" ||
@@ -645,9 +645,7 @@ Encoder::Embedding::~Embedding() {
 std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     const core::Image& image, const Observer& observer,
     const CancellationCheck& is_cancelled) {
-  return impl_->hidden == 1152
-             ? EncodeAs<1152, 72>(image, observer, is_cancelled)
-             : EncodeAs<1024, 64>(image, observer, is_cancelled);
+  return EncodeAs<1024, 64>(image, observer, is_cancelled);
 }
 
 template<unsigned kHidden, unsigned kHeadDim>

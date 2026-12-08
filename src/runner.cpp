@@ -9,6 +9,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/options.hpp>
 #include <map>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -66,6 +67,9 @@ public:
   }
 
   Value Decide(const Value& request) override {
+    // gufo 0.40.0 sends one request at a time; the lock keeps the model's
+    // buffers safe if a later gufo does not.
+    const std::lock_guard lock(mutex_);
     const Value* questions = request.find("questions");
     std::size_t located = 0;
     if (questions && questions->is_object())
@@ -322,6 +326,7 @@ private:
 
   std::unique_ptr<gufo::tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<Engine> engine_;
+  std::mutex mutex_;
   std::shared_ptr<const vision_copy::PictureEncoder> encoder_;
   std::size_t max_tokens_;
   bool isolated_;

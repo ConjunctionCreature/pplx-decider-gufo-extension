@@ -5,16 +5,16 @@ Runs Perplexity's decision models,
 and the smaller
 [pplx-decider-flash-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3),
 on [gufo](https://github.com/gufo-org/gufo). It answers
-`noul`, `choice`, `score` and `locate` questions about a text, with or without
+yes/no (`noul`), `choice`, `score` and `locate` questions about a text, with or without
 pictures, through `gufo decide` and `gufo serve decision`.
 
-Supported: pplx-decider v1.3 only, both sizes.
+Only version 1.3 of the two models is supported.
 
 Perplexity explains what the models do and how they were trained in
 [Perplexity Decider](https://www.perplexity.ai/hub/blog/perplexity-decider).
 
 - **Maintainer:** TMcManus (Conjunction Creature)
-- **gufo version:** 0.40.0 (tested), extension API 0.3.0 or newer
+- **gufo version:** 0.40.0 (tested), extension API 0.3.67
 - **Tested on:** Linux only, on an AMD Strix Halo iGPU (gfx1151)
 
 ## How it compares
@@ -38,7 +38,7 @@ Qwen3-Reranker-0.6B and EmbeddingGemma 2 are built into
 | Same meaning or not | 500 pairs | average precision | 97 · 0.89 s | 95 · 0.16 s | 93 · 0.04 s | 70 · 0.04 s | 60 · 0.01 s |
 | How similar in meaning | 500 pairs | Spearman correlation | 95 · 0.90 s | 94 · 0.16 s | 90 · 0.04 s | 82 · 0.03 s | 89 · 0.01 s |
 | Does the evidence support a claim | 250 claims | average precision | 96 · 0.84 s | 95 · 0.14 s | 92 · 0.05 s | 66 · 0.03 s | 51 · 0.02 s |
-| Memory while serving | | | 28.5 GiB | 6.2 GiB | 2.4 GiB | 2.0 GiB | 1.1 GiB |
+| Memory while serving (GiB) | | | 28.5 GiB | 6.2 GiB | 2.4 GiB | 2.0 GiB | 1.1 GiB |
 | Load time | | | 7.1 s | 2.1 s | 0.8 s | 0.7 s | 1.9 s |
 
 pplx-decider-v1.3 had the best score on five of the six tasks. It was 15 to
@@ -48,7 +48,8 @@ of the time and a fifth of the memory.
 On the science search task, EmbeddingGemma 2 scored as well in under a hundredth
 of the time. A search item is one query with 20 documents. How we measured it,
 the prompts, the sample sizes and how far each score could move with a
-different sample are in [docs/comparison.md](docs/comparison.md).
+different sample are in [docs/comparison.md](docs/comparison.md). Only the totals were kept, not
+each item's answer, so the scores can be checked only by running the comparison again.
 
 ## Quick start
 
@@ -122,8 +123,9 @@ gufo serve decision --model pplx-decider-v1.3-Q8_0-bf16out.gguf \
 ```
 
 `docs/how-to.md` says what each one does, under "Start gufo".
-`--decider-locate` turns on `locate` questions. Loading it added 3 seconds
-to startup and 3.4 GiB of memory, and left every other answer unchanged.
+`--decider-locate` turns on `locate` questions. On the 27B with `--context
+32768`, loading it added 3 seconds to startup and 3.4 GiB of memory, and left
+every other answer unchanged.
 
 `--decider-mode` is the one choice to make. Perplexity's default,
 `separate`, reads the text again for each question, so adding a question
@@ -166,20 +168,82 @@ gufo extension install /absolute/path/to/this/repo
 ```
 
 gufo builds the extension as a module in about 12 seconds and keeps it in its
-extensions folder (`GUFO_EXTENSIONS_DIR`). Run it again after upgrading gufo.
+extensions folder (`GUFO_EXTENSIONS_DIR`). After upgrading gufo, run
+`gufo extension update` to rebuild it.
+
+With Nix, `flake.nix` builds gufo 0.40.0 with this extension inside. From a
+checkout, adding gufo's binary cache (without it, Nix compiles the ROCm
+toolchain first, which takes hours):
+
+```sh
+nix build . --extra-experimental-features 'nix-command flakes' \
+  --option extra-substituters https://gufo.cachix.org \
+  --option extra-trusted-public-keys 'gufo.cachix.org-1:rfZe3n4lHINgyoACKzs5EthIZmBNvEyCCtufUpth0PE='
+./result/bin/gufo diagnose --section extensions   # lists pplx_decider
+```
+
+Nix applies the two `--option` settings only for a trusted user; otherwise
+put them in `nix.conf`. Built and answered a request on 2026-12-08 (Linux,
+`gfx1151`; about 14 minutes with the cache).
 
 ## Tests
 
-The how-to guide, `docs/how-to.md`, is the test: `tests/run.py` sends every
+The how-to guide, `docs/how-to.md`, is part of the test: `tests/run.py` sends every
 request in it, and every case in `tests/fixtures/cases/`, to gufo and checks the answer
 against Perplexity's. `tests/README.md` says how to run it.
+
+## Test results
+
+`tests/run.py` runs 13 checks on each model, with the extension installed as a
+module in gufo 0.40.0 (2026-12-08). Each check compares gufo's answers with
+Perplexity's code and ends in one of three results:
+
+| Result | Meaning |
+|---|---|
+| pass | every answer and refusal is the same as Perplexity's, and every number is within 0.02 of Perplexity's |
+| pass, changed confidence | every answer is the same, but some number is more than 0.02 off; or an answer differs only where Perplexity's own scores were a near tie: its top two choices within 0.04, or a locate span within 0.05 of the 0.5 cut-off. The test lists each change |
+| fail | any other different answer or refusal |
+
+| Model | Pass | Pass, changed confidence | Fail |
+|---|---|---|---|
+| pplx-decider-v1.3 | 8 | 5 | 0 |
+| pplx-decider-flash-v1.3 | 7 | 6 | 0 |
+
+How far gufo's numbers are from Perplexity's, over every number both give.
+Most are probabilities and confidences from 0 to 1, allowed 0.02; a score's
+weighted level is allowed 0.02 for each step between levels.
+
+| Model | Numbers | Average gap | Largest gap | Over 0.02 | Answers changed at a near tie |
+|---|---|---|---|---|---|
+| pplx-decider-v1.3 | 596 | 0.004 | 0.090, a locate span; 0.041 for any other answer | 22 (4%) | 3 |
+| pplx-decider-flash-v1.3 | 547 | 0.005 | 0.072, a locate span; 0.041 for any other answer | 35 (6%) | 4 |
+
+Those seven changed answers are each at a near tie;
+`tests/README.md` lists them. Flash also matches Perplexity's code run on the
+CPU on 148 of 149 requests. [docs/QUALITY.md](docs/QUALITY.md) has the details
+and what is not covered.
+
+## Benchmarks
+
+On the Strix Halo, one yes/no question about 1,900 tokens of text takes
+3.4 s on the 27B and 0.54 s on Flash; about 27,500 tokens take 60 s and 13 s.
+Asking 8 questions in `isolated` mode costs little more than one.
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every workload and how they
+were measured.
 
 ## Known gaps
 
 - `box` questions are not supported.
-- Pictures are accepted only as `data:image/` links in PNG, JPEG or WebP.
+- Pictures go inside the request as base64 text (a data URL), in PNG, JPEG
+  or WebP: `"images": ["data:image/jpeg;base64,/9j/4AAQ..."]`. A web address
+  (`https://...`) or a file path is refused.
 - `--context` stops at 32,768 tokens. Longer text is refused with the number
   of tokens it needs.
+- A request can't be cancelled once it starts: gufo 0.40.0 gives decision
+  extensions no way to stop. If the client hangs up, the request still runs
+  to the end, and later requests wait for it.
+- Sending several requests at once adds no speed: gufo answers them one
+  after another.
 
 ## Credits
 

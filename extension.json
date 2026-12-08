@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "pplx_decider",
-  "version": "0.1.0",
-  "api_version": ">= 0.3.0",
+  "version": "0.1.1",
+  "api_version": ">= 0.3.67",
   "entry": "pplx_decider_register",
   "registration_target": "gufo_pplx_decider",
   "depends": [],
@@ -61,7 +61,8 @@
     }
   },
   "licenses": [
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "models": [
     {

@@ -14,6 +14,8 @@ and that the answer shown is Perplexity's.
 | `fixtures/cases/<section>.jsonl` | one case per line: its name, how gufo is started (`setup`), the request, Perplexity's answer on the 27B (`perplexity`) and on Flash (`flash`), and gufo's refusal reason if gufo refuses it |
 | `fixtures/pictures/` | the pictures some cases send; the test puts each in its request as a `data:image/...;base64,` link |
 | `run.py` | the test |
+| `no_gpu.cmake` | the check for a gufo built without GPU code (ctest, below) |
+| `bench.py` | timing, not a test: `docs/BENCHMARKS.md` |
 
 ## Run it
 
@@ -31,15 +33,29 @@ uv run tests/run.py --gufo gufo \
   --locate pplx-decider-v1.3/locate-span
 ```
 
-The first check is that gufo was built from a commit of this extension with
+To test the extension the way the README installs it, as a module in gufo's
+image, pass `--image` instead of `--gufo`. The test installs this checkout with
+`gufo extension install` into a scratch folder under `/tmp` and runs gufo from
+the image with podman; the checkout must have no uncommitted changes, and the
+first lines name the image and the commit:
+
+```sh
+uv run tests/run.py --image ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:5879bce86eafb25d8fcd2e60098461487b44084f5d31fd932ebf772038e7afec \
+  --model pplx-decider-v1.3-Q8_0-bf16out.gguf \
+  --mmproj mmproj-pplx-decider-v1.3-BF16.gguf \
+  --locate pplx-decider-v1.3/locate-span
+```
+
+With `--gufo`, the first check is that gufo was built from a commit of this extension with
 no uncommitted changes, as `gufo diagnose --section extensions` reports it.
 If not, the test prints `FAIL` with the reason and stops with exit 2, so a
 result always names the code it tested.
 
-Each guide section prints `pass`, `diverges` or `FAIL` and its feature claim on every
-run, with what differed underneath. `diverges` means every answer and refusal
-is Perplexity's, but some numbers fall outside the 0.02 tolerance from
-Perplexity's setup; it prints how many and the largest gap. The test exits 1 only for a
+Each guide section prints `pass`, `pass, changed confidence` or `FAIL` and its feature claim on every
+run, with what differed underneath. `pass, changed confidence` means no difference beyond what the rules below
+allow, but something moved: a number more than 0.02 from Perplexity's,
+a near tie that picked the other option, or a span near the cut-off that fell on
+the other side. It prints each one, how many, and the largest gap. The test exits 1 only for a
 `FAIL`. Three more checks print the same way: the server
 gives the same answers as the command line, the server still answers after a
 refusal, and the README's examples still get their answers. A section that no
@@ -49,6 +65,28 @@ model file or picture is missing, the test prints `skipped` and exits with 77;
 that is not a pass. The first lines of the output name the gufo binary (by its
 sha256) and the model file that were tested.
 
+## With ctest
+
+Built into gufo from source (`-DGUFO_EXTENSION_DIRS=<this repo>` with
+`BUILD_TESTING` on), the extension adds one ctest entry, depending on the
+build:
+
+| gufo build | Entry | What it checks |
+|---|---|---|
+| `cpu-test` preset (no GPU code) | `pplx_decider.no_gpu` | gufo lists this extension and reports the `pplx-decider` provider unavailable, with a reason that names the missing GPU support |
+| `gpu-test` preset | `pplx_decider.models` | `run.py` with that gufo; it reads the model paths from `PPLX_DECIDER_MODEL`, `PPLX_DECIDER_MMPROJ` and `PPLX_DECIDER_LOCATE`, and is skipped without them |
+
+```sh
+ctest --test-dir build/cpu-test -R '^pplx_decider\.' -V
+PPLX_DECIDER_MODEL=... PPLX_DECIDER_MMPROJ=... PPLX_DECIDER_LOCATE=... \
+  ctest --test-dir build/gpu-test -R '^pplx_decider\.' -V
+```
+
+## Timing
+
+`bench.py` takes the same model arguments as `run.py`, and `--out FILE` for
+the JSON results. It measures; it checks no answers.
+
 ## What counts as the same answer
 
 | Part of the answer | Rule |
@@ -56,9 +94,9 @@ sha256) and the model file that were tested.
 | question names, order, types | exactly the same |
 | `usage`: token counts and the number of passes (`sequences`) | exactly the same |
 | probabilities, confidence, span scores | within 0.02 |
-| the chosen option | gufo's own most likely option; the same as Perplexity's, unless Perplexity's top two are within 0.04, when either of those two passes |
+| the chosen option | gufo's own most likely option; the same as Perplexity's, unless Perplexity's top two are within 0.04, when either of those two is allowed and prints as `pass, changed confidence` |
 | the score | within 0.02 for each step between levels |
-| locate spans | the same, except a span scored within 0.05 of the 0.5 cut-off may be missing or extra |
+| locate spans | the same, except a span scored within 0.05 of the 0.5 cut-off may be missing or extra, and prints as `pass, changed confidence` |
 | refusals | exit status 2 or HTTP 400, with the same reason; where Perplexity says "raise max_length", gufo says "raise --context" |
 
 Some requests have no Perplexity refusal to copy, so gufo gives its own
@@ -96,48 +134,58 @@ Flash's answers (`flash`) came from the same code and settings on
 `pplx-decider-flash-v1.3` as downloaded, every setup, on 2026-12-06. Its locate
 adapter accepts the published `tokenizer.json`.
 
-## Measured divergence
+## Changed confidence
+
+Measured 2026-12-08 on the Q8_0-bf16out file of each model, extension
+`372a333`, every request, command line; three runs, and a fourth on `bce7d78`
+(0.1.1), gave bit-identical numbers.
+Every number is counted where gufo and Perplexity both give it: refusals are
+skipped, and a locate span counts only when both found it. A score (the
+weighted level) has its own tolerance, 0.02 for each step between levels.
 
 On `pplx-decider-v1.3`, the sections The request, Structure, Locate questions,
-Images and Limits diverge. gufo gives the same answers and refusals as
-Perplexity, and splits requests the same way, but some numbers land further
-than 0.02 from Perplexity's. Measured 2026-12-04 on the
-Q8_0-bf16out file, every request, command line:
+Images and Limits pass with changed confidence:
 
-| Kind of number | How many | Average gap | Largest gap | Over 0.02 |
+| Kind of number | How many | Average gap | Largest gap | Over its tolerance |
 |---|---|---|---|---|
-| locate span score | 142 | 0.0064 | 0.090 | 16 |
-| yes/no probability | 125 | 0.0030 | 0.041 | 2 |
-| score confidence | 22 | 0.0068 | 0.026 | 1 |
-| score level probability | 87 | 0.0028 | 0.015 | 0 |
-| choice probability | 60 | 0.0017 | 0.010 | 0 |
-| choice confidence | 19 | 0.0037 | 0.015 | 0 |
-| any number, in a request with a picture (2026-12-06) | 102 | 0.0044 | 0.030 | 4 |
+| locate span score | 146 | 0.0062 | 0.090 | 16 |
+| yes/no probability | 140 | 0.0031 | 0.041 | 3 |
+| score (weighted level) | 30 | 0.0052 | 0.030 | 0 |
+| choice confidence | 32 | 0.0038 | 0.029 | 1 |
+| score confidence | 30 | 0.0054 | 0.025 | 2 |
+| choice probability | 104 | 0.0017 | 0.020 | 0 |
+| score probability | 114 | 0.0028 | 0.016 | 0 |
 
-One locate span, scored 0.51 by both, is missing from gufo's answer and another
-is extra; the rules allow that. The full-precision BF16 file gave the same
-gaps in an earlier run, so they don't come from the smaller file; for the
-picture requests it was checked again on 2026-12-06, with the same result. Perplexity's
-code computes in bf16, which may account for some of the gap; that has not
-been proven.
+The
+locate and short-request answers came from the older `tokenizer.json` (above),
+so treat their gaps as approximate. Perplexity's code computes in bf16, which
+may account for some of the gap; that has not been proven.
 
 On `pplx-decider-flash-v1.3`, The request, Yes/no questions, Choice questions,
-Locate questions, Several questions in one request and Images diverge. Answers, refusals and splits match; numbers drift a little further
-than on the 27B. Measured 2026-12-07 on the Flash Q8_0-bf16out file, every
-request, command line:
+Locate questions, Several questions in one request and Images pass with changed confidence:
 
-| Kind of number | How many | Average gap | Largest gap | Over 0.02 |
+| Kind of number | How many | Average gap | Largest gap | Over its tolerance |
 |---|---|---|---|---|
-| locate span score | 89 | 0.0087 | 0.072 | 12 |
-| yes/no probability | 133 | 0.0028 | 0.040 | 2 |
-| score confidence | 26 | 0.0079 | 0.032 | 4 |
-| score level probability | 99 | 0.0039 | 0.022 | 2 |
-| choice probability | 81 | 0.0044 | 0.032 | 8 |
-| choice confidence | 25 | 0.0084 | 0.041 | 5 |
-| any number, in a request with a picture | 102 | 0.0053 | 0.041 | 9 |
+| locate span score | 97 | 0.0080 | 0.072 | 12 |
+| choice confidence | 32 | 0.0078 | 0.041 | 6 |
+| score (weighted level) | 30 | 0.0088 | 0.040 | 0 |
+| yes/no probability | 140 | 0.0028 | 0.040 | 2 |
+| score confidence | 30 | 0.0074 | 0.032 | 4 |
+| choice probability | 104 | 0.0041 | 0.032 | 9 |
+| score probability | 114 | 0.0037 | 0.022 | 2 |
 
-Two locate spans, scored 0.53 and 0.50, are extra in gufo's answer; the rules
-allow that. Whether Flash's full-precision BF16 file closes the gap has not
-been checked.
+Whether Flash's full-precision BF16 file closes the gap has not been checked.
+
+Answers the rules let change, every one, on 2026-12-08. Each prints as
+`pass, changed confidence`:
+
+| Model | Request | What changed |
+|---|---|---|
+| 27B | picture from a website (WebP): web content | chose "LLM quants" over "nuts"; Perplexity has the two exactly tied (0.3933 each) |
+| 27B | locate hawk timestamps | span "2026-10-25 08:15" (0.514) missing |
+| 27B | locate power numbers | span "0.06 kWh" (0.514) extra |
+| Flash | only choice; east cache check (the same question) | chose "second" over "first"; Perplexity has the two exactly tied (0.4956 each) |
+| Flash | locate cache places | span "West Cache, under the fern, south of the nest" (0.527) extra |
+| Flash | locate model names | span "8B" (0.502) extra |
 
 Only the Q8_0-bf16out file is held to these rules. Smaller files drift further.

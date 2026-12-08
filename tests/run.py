@@ -16,20 +16,26 @@ check; its feature claim is that file's row in docs/fidelity.md. It passes when:
   "Shown from `tests/fixtures/cases/NAME.jsonl`." shows, is one of those cases, and the
   answer shown is Perplexity's, rounded to 3 decimals.
 
-A section whose only differences are numbers further than 0.02 from Perplexity's prints
-`diverges`, not `FAIL`: the answers are the same, the numbers drift from Perplexity's setup.
+A section whose only differences are ones the rules allow prints `pass, changed confidence`, not `FAIL`: numbers
+more than 0.02 from Perplexity's, or an answer that changed at a knife edge (Perplexity's top two choices
+within 0.04, or a locate span within 0.05 of the 0.5 cut-off). Each one is listed underneath.
 
     run.py --gufo PATH --model Q8_0.gguf --locate DIR --mmproj PATH [--out DIR] [--only SETUP]
+    run.py --image IMAGE --model ...   (installs this checkout into gufo's image as a module first)
 
 A missing model file or picture is a skip (exit 77), never a pass.
 """
 
 import argparse
+import atexit
 import base64
 import struct
 import hashlib
 import json
+import os
 import re
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -44,11 +50,11 @@ FIXTURES = TESTS / "fixtures"
 REPO = TESTS.parent
 GUIDE = REPO / "docs/how-to.md"
 FIDELITY = REPO / "docs/fidelity.md"
-# How close is close enough (operator decision, 2026-12-04).
+# How close is close enough; tests/README.md "Changed confidence" has the gaps seen.
 GAP = 0.02  # probabilities, confidence and span scores
 CUTOFF, NEAR = 0.5, 0.05  # a locate span may be missing or extra only this near the cut-off
 SHOWN = 0.0005 + 1e-9  # the guide rounds to 3 decimals
-DIVERGES = re.compile(r" \(diverges by (\d+\.\d+)\)$")  # ends a number-only difference
+ALLOWED = re.compile(r" \(off by (\d+\.\d+)\)$")  # ends a difference the rules allow
 SETUPS = {
     # name: options gufo loads the model with
     "separate": [],
@@ -114,20 +120,20 @@ def close(a, b, gap=GAP):
     return abs(a - b) <= gap
 
 
-def compare_answer(request, got, want, gap=GAP, diverge=True):
+def compare_answer(request, got, want, gap=GAP, allow=True):
     """Return a list of differences between gufo's answer and Perplexity's; empty means they match."""
     try:
-        return _compare(request, got, want, gap, diverge and gap == GAP)
+        return _compare(request, got, want, gap, allow and gap == GAP)
     except (KeyError, IndexError, TypeError, AttributeError) as err:  # a missing field or the wrong shape
         return [f"the answer has the wrong shape ({type(err).__name__}: {err})"]
 
 
-def _compare(request, got, want, gap, diverge):
+def _compare(request, got, want, gap, allow):
     diff = []
 
     def number(line, g, w):
-        """A number outside the gap: a divergence from Perplexity, or an error (the guide, the server)."""
-        diff.append(f"{line} (diverges by {abs(g - w):.3f})" if diverge else line)
+        """A number outside the gap: allowed against Perplexity, an error elsewhere (the guide, the server)."""
+        diff.append(f"{line} (off by {abs(g - w):.3f})" if allow else line)
 
     if list(got.get("answers", {})) != list(want["answers"]):
         return [f"questions or their order differ: {list(got.get('answers', {}))} != {list(want['answers'])}"]
@@ -155,8 +161,12 @@ def _compare(request, got, want, gap, diverge):
             near_tie = len(ranked) > 1 and w["probabilities"][ranked[0]] - w["probabilities"][ranked[1]] <= 2 * gap
             if g["choice"] != own:
                 diff.append(f"{name}: choice {g['choice']} is not its own most likely option {own}")
-            elif g["choice"] != w["choice"] and not (near_tie and g["choice"] in ranked[:2]):
-                diff.append(f"{name}: choice {g['choice']} != {w['choice']}")
+            elif g["choice"] != w["choice"]:
+                if near_tie and g["choice"] in ranked[:2]:  # allowed, but counted: a near tie changed the winner
+                    number(f"{name}: choice {g['choice']} != {w['choice']}, Perplexity's top two within {2 * gap}",
+                           w["probabilities"][g["choice"]], w["probabilities"][w["choice"]])
+                else:
+                    diff.append(f"{name}: choice {g['choice']} != {w['choice']}")
         if w["type"] == "score":
             if g["legend"] != w["legend"]:
                 diff.append(f"{name}: legend {g['legend']} != {w['legend']}")
@@ -179,8 +189,11 @@ def _compare(request, got, want, gap, diverge):
             near = NEAR if gap == GAP else 0  # the guide shows every span Perplexity found
             for key in G.keys() ^ W.keys():
                 s = G.get(key) or W[key]
+                what = f"{name}: span {s['text']!r} ({s['score']:.2f}) {'extra' if key in G else 'missing'}"
                 if abs(s["score"] - CUTOFF) > near:
-                    diff.append(f"{name}: span {s['text']!r} ({s['score']:.2f}) {'extra' if key in G else 'missing'}")
+                    diff.append(what)
+                else:  # allowed, but counted: a span near the cut-off fell on the other side
+                    number(f"{what}, within {near} of the cut-off", s["score"], CUTOFF)
     return diff
 
 
@@ -321,9 +334,39 @@ def built_from(gufo):
     return ext["revision"], ""
 
 
+def module_gufo(image, paths):
+    """(gufo command, commit, problem): installs this checkout as a module into a scratch store, the way the
+    README does (`gufo extension install`), and returns a command that runs gufo from IMAGE with it.
+    gufo reports no commit for a module, so the commit is the checkout's, and only a clean checkout is used."""
+    git = lambda *a: subprocess.run(["git", "-C", str(REPO), *a], capture_output=True, text=True).stdout.strip()
+    commit = git("rev-parse", "HEAD")
+    if git("status", "--porcelain"):
+        return None, commit, "the checkout has uncommitted changes"
+    tmp = Path(tempfile.mkdtemp(prefix="pplx-decider-test-"))
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    (tmp / "home").mkdir()
+    run = ["podman", "run", "--rm", "-i", "--network", "host", "--userns", "keep-id", "--user", str(os.getuid()),
+           "--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "keep-groups",
+           "--security-opt", "seccomp=unconfined", "--ulimit", "memlock=-1", "--memory", "16g",
+           "-e", f"HOME={tmp}/home", "-e", f"GUFO_EXTENSIONS_DIR={tmp}/store",
+           "-v", "/tmp:/tmp", "-v", f"{REPO}:/ext:ro"]
+    for d in sorted({str(Path(x).resolve().parent) for x in paths}):
+        run += ["-v", f"{d}:{d}:ro"]
+    run.append(image)
+    p = subprocess.run([*run, "gufo", "extension", "install", "--yes", "/ext"], capture_output=True, text=True)
+    if p.returncode:
+        return None, commit, f"gufo extension install exited {p.returncode}: {(p.stdout + p.stderr)[-1500:]}"
+    shim = tmp / "gufo"
+    shim.write_text(f"#!/bin/sh\nexec {shlex.join(run)} gufo \"$@\"\n")
+    shim.chmod(0o755)
+    return str(shim), commit, ""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gufo", required=True)
+    how = ap.add_mutually_exclusive_group(required=True)
+    how.add_argument("--gufo", help="a gufo binary built with this extension from a commit")
+    how.add_argument("--image", help="gufo's container image; the test installs this checkout into it as a module")
     ap.add_argument("--model", required=True)
     ap.add_argument("--locate", required=True)
     ap.add_argument("--mmproj", required=True)
@@ -369,10 +412,16 @@ def main():
             c["request"]["images"] = [
                 f"data:image/{MIME[Path(p).suffix]};base64," + base64.b64encode((FIXTURES / p).read_bytes()).decode()
                 for p in c["pictures"]]
-    print(f"gufo {a.gufo} sha256 {hashlib.sha256(Path(a.gufo).read_bytes()).hexdigest()[:16]}")
-    commit, problem = built_from(a.gufo)
-    print(f"{'FAIL' if problem else 'pass'}: gufo was built from commit {commit or '(none)'} of this extension,"
-          " with no uncommitted changes", flush=True)
+    if a.image:
+        print(f"gufo from image {a.image}")
+        a.gufo, commit, problem = module_gufo(a.image, [a.model, a.mmproj, a.locate])
+        print(f"{'FAIL' if problem else 'pass'}: gufo has this extension installed as a module from commit"
+              f" {commit or '(none)'}, with no uncommitted changes", flush=True)
+    else:
+        print(f"gufo {a.gufo} sha256 {hashlib.sha256(Path(a.gufo).read_bytes()).hexdigest()[:16]}")
+        commit, problem = built_from(a.gufo)
+        print(f"{'FAIL' if problem else 'pass'}: gufo was built from commit {commit or '(none)'} of this extension,"
+              " with no uncommitted changes", flush=True)
     if problem:
         print("    " + problem)
         sys.exit(2)
@@ -418,7 +467,7 @@ def main():
                     fails = [f"HTTP {status}"] if status != 200 else compare_answer(c["request"], body, c["perplexity"])
                     record(c["section"], c["case"] + " (server)", fails)
                     cli = raw[c["case"] + " (command line)"]
-                    record(SERVER_SAME, c["case"], [f"HTTP {status}"] if status != 200 else compare_answer(c["request"], body, cli, diverge=False))
+                    record(SERVER_SAME, c["case"], [f"HTTP {status}"] if status != 200 else compare_answer(c["request"], body, cli, allow=False))
                 else:
                     msg = body.get("error", {}).get("message")
                     fails = ([] if status == 400 else [f"HTTP {status}, not 400"]) + (
@@ -452,7 +501,7 @@ def main():
 
     checks = [(h, p) for h, _, p, _ in sections] + [(k, "") for k in results if k.startswith("tests/fixtures/cases/")]
     checks += [(SERVER_SAME, ""), (SERVER_NEXT, ""), (readme, "")]
-    failed = diverged = 0
+    failed = changed = skipped = 0
     for name, claim in checks:
         title = f"{name}: {claim}" if claim else name
         fails = results.get(name, [])
@@ -462,24 +511,27 @@ def main():
             ran = name in results
         if not ran:
             print(f"{'not run' if a.only else 'FAIL'}: {title}")
+            skipped += bool(a.only)
             if not a.only:
                 print("    no request checked this; are the case files complete?")
                 failed += 1
             continue
-        gaps = [float(m[1]) for f in fails if (m := DIVERGES.search(f))]
+        gaps = [float(m[1]) for f in fails if (m := ALLOWED.search(f))]
         if fails and len(gaps) == len(fails):
-            diverged += 1
-            print(f"diverges: {title}")
-            print(f"    same answers; {len(gaps)} numbers outside the {GAP} tolerance, largest {max(gaps):.3f}")
+            changed += 1
+            print(f"pass, changed confidence: {title}")
+            print(f"    {len(gaps)} changes the rules allow (more than {GAP} off, or an answer flipped at a near tie),"
+                  f" largest {max(gaps):.3f}")
         else:
             failed += bool(fails)
             print(f"{'FAIL' if fails else 'pass'}: {title}")
-            fails = sorted(fails, key=lambda f: bool(DIVERGES.search(f)))  # wrong answers first
+            fails = sorted(fails, key=lambda f: bool(ALLOWED.search(f)))  # wrong answers first
         for f in fails[:10]:
             print("    " + f)
         if len(fails) > 10:
             print(f"    ... {len(fails) - 10} more")
-    print(f"{len(checks) - failed - diverged} of {len(checks)} checks pass, {diverged} diverge, {failed} fail")
+    print(f"{len(checks) - failed - changed - skipped} of {len(checks)} checks pass, {changed} pass with changed confidence, {failed} fail"
+          + (f", {skipped} not run" if skipped else ""))
     sys.exit(1 if failed else 0)
 
 

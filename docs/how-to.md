@@ -218,7 +218,7 @@ Tested by `tests/fixtures/cases/score.jsonl`.
 ## Locate questions (`locate`)
 
 A `locate` question finds pieces of the text (spans). The question name is
-what to look for; `instructions` can say it more exactly. Each span has its
+what to look for; `instructions` can describe it more precisely. Each span has its
 `start` and `end` position in the state (in characters, `end` not included),
 its `text`, and a `score`. Spans scoring under 0.5 are left out.
 
@@ -314,10 +314,6 @@ described by what they cover and what they don't.
 }
 ```
 
-`instructions` and `criteria` may also be left out, `null` or empty. The
-question name then stands in for the instructions, and choices or levels with
-no description show only their names.
-
 Tested by `tests/fixtures/cases/structure.jsonl`.
 
 ## Several questions in one request
@@ -348,8 +344,8 @@ per document" into "a whole checklist per document":
 | a 240-word science abstract | 13 s | 1.6 s |
 | a 1,700-word text | 80 s | 6 s |
 
-Measured with the Q8_0 model, as the middle value over 40 abstracts and 10
-long texts.
+Measured with pplx-decider-v1.3 (27B, Q8_0), the median over 40 abstracts
+and 10 long texts.
 
 So jobs like these become practical:
 
@@ -433,8 +429,10 @@ Tested by `tests/fixtures/cases/several-questions.jsonl`.
 
 ## Images
 
-Pictures go in `images`, as `data:image/...;base64,` links. They need
-`--mmproj FILE`. gufo reads PNG, JPEG and WebP; any other format is refused.
+Pictures go inside the request as base64 text (a data URL), in PNG, JPEG
+or WebP: `"images": ["data:image/jpeg;base64,/9j/4AAQ..."]`. A web address
+(`https://...`) or a file path is refused, and so is any other format. They
+need `--mmproj FILE`.
 
 Pictures belong to the whole request, like the state: every question is
 asked about the state and all the pictures together. To ask about one picture

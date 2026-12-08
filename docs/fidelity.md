@@ -28,14 +28,15 @@ those places.
 | `tests/fixtures/cases/refused.jsonl` | every request Perplexity refuses is refused with the same reason, word for word, and requests that crash Perplexity's code are refused with a clear one. |
 
 "Matches" allows a tolerance: each probability, confidence and span score may
-be up to 0.02 from Perplexity's. A section whose answers all match, but where
-some numbers fall outside that tolerance, prints `diverges`: the answers are
-Perplexity's, and the numbers drift from Perplexity's setup. A different
-answer or refusal prints `FAIL`.
+be up to 0.02 from Perplexity's. A section prints `pass, changed confidence` when its only
+differences are ones the rules allow: numbers outside that tolerance, or an
+answer that changed at a near tie (Perplexity's top two choices within
+0.04 of each other, or a locate span within 0.05 of the 0.5 cut-off). Any
+other different answer or refusal prints `FAIL`.
 
 The exact rules for "the same answer", and how far gufo's numbers are from
 Perplexity's today on each model, are in `tests/README.md` ("What counts as
-the same answer" and "Measured divergence").
+the same answer" and "Changed confidence").
 
 ## Several questions in one request
 
@@ -93,12 +94,12 @@ Shown from `tests/fixtures/cases/images.jsonl`.
 |---|---|---|
 | GIF, BMP and TIFF pictures | reads them | gufo refuses them before the extension sees them: `image data URL type "image/gif" is not supported; use PNG, JPEG or WebP` |
 | Phone photos stored on their side | reads them on their side | turns them upright first |
-| Picture as a file path or a Python image | accepted | only `data:image/` links |
-| Numbers | the reference | within 0.02 of it (16-bit and 8-bit weights) |
+| Picture as a file path or a Python image | accepted | refused, and so is a web address: only base64 data URLs (`data:image/jpeg;base64,...`) |
+| Numbers | the reference | mostly within 0.02 of it; locate span scores up to 0.09 away. Only the Q8_0-bf16out files are tested |
 | Requests that crash Perplexity's code | a Python error | refused with a reason |
 | Locate without its adapter | loads it on first use | refused: start gufo with `--decider-locate DIR` |
 | Length limit | can be raised past 32,768 | `--context` stops at 32,768 |
-| Temperature, raw scores (`logits`), fast path | built | not built |
+| Temperature, raw scores (`logits`), the packed "fast path" (`fast.py`, CUDA only) | supported | not supported |
 
 ## Perplexity's code and Jev
 
@@ -108,7 +109,7 @@ Perplexity's code:
 
 | What | Jev | Perplexity's code, and gufo |
 |---|---|---|
-| `model` | required; the answer names the version that replied | not read |
+| `model` | required; the answer names the version that replied | Perplexity's code doesn't read it; `gufo serve` refuses a name it doesn't serve, `gufo decide` ignores it |
 | A picture in `assets`, named in `state` | read | ignored, with no error: the answer is given without the picture |
 | Score levels | 1 to 10 | 2 to 255 |
 | A bad request | HTTP 422 with a `detail` list | HTTP 400 with the reason in `error.message` |
