@@ -1,0 +1,158 @@
+{
+  "schema": 1,
+  "name": "pplx_decider",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "pplx_decider_register",
+  "registration_target": "gufo_pplx_decider",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "pplx-decider",
+      "capability": "decision",
+      "keys": [
+        "gguf:qwen35"
+      ],
+      "model_ids": [
+        "pplx-decider-v1.3",
+        "pplx-decider-flash-v1.3"
+      ],
+      "target": "gufo_pplx_decider_hip",
+      "entry": "pplx_decider_provider_register"
+    }
+  ],
+  "options": [
+    {
+      "name": "--decider-mode",
+      "type": "string",
+      "commands": [
+        "decide",
+        "serve decision"
+      ],
+      "providers": [
+        "pplx-decider"
+      ],
+      "help": "separate (one sequence per question, default) or isolated (one sequence per request)"
+    },
+    {
+      "name": "--decider-locate",
+      "type": "string",
+      "commands": [
+        "decide",
+        "serve decision"
+      ],
+      "providers": [
+        "pplx-decider"
+      ],
+      "help": "the checkpoint's locate-span folder, or its locate_config.json, for locate questions"
+    }
+  ],
+  "targets": {
+    "gufo_pplx_decider": {
+      "requires": []
+    },
+    "gufo_pplx_decider_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "licenses": [
+    "LICENSE"
+  ],
+  "models": [
+    {
+      "id": "pplx-decider-v1.3",
+      "provider": "pplx-decider",
+      "license": "apache-2.0",
+      "description": "Perplexity pplx-decider v1.3 (27B), Q8_0 GGUF with a BF16 output layer",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "ConjunctionCreature/pplx-decider-v1.3-GGUF",
+            "revision": "c93cf1b743089e85217a285f80a623a5e76548ee"
+          },
+          "include": [
+            "pplx-decider-v1.3-Q8_0-bf16out.gguf"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "ConjunctionCreature/pplx-decider-v1.3-GGUF",
+            "revision": "c93cf1b743089e85217a285f80a623a5e76548ee"
+          },
+          "include": [
+            "mmproj-pplx-decider-v1.3-BF16.gguf"
+          ]
+        },
+        {
+          "role": "locate",
+          "option": "--decider-locate",
+          "install": "default",
+          "source": {
+            "hf": "perplexity-ai/pplx-decider-v1.3",
+            "revision": "1e8da83870a39a7213293b152d895c69ca8182e1"
+          },
+          "include": [
+            "locate-span/*"
+          ],
+          "entry": "locate-span/locate_config.json"
+        }
+      ]
+    },
+    {
+      "id": "pplx-decider-flash-v1.3",
+      "provider": "pplx-decider",
+      "license": "apache-2.0",
+      "description": "Perplexity pplx-decider-flash v1.3, Q8_0 GGUF with a BF16 output layer",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "ConjunctionCreature/pplx-decider-flash-v1.3-GGUF",
+            "revision": "4abc1496d4d0127bc7d6ef804b3d95ada87aa49a"
+          },
+          "include": [
+            "pplx-decider-flash-v1.3-Q8_0-bf16out.gguf"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "ConjunctionCreature/pplx-decider-flash-v1.3-GGUF",
+            "revision": "4abc1496d4d0127bc7d6ef804b3d95ada87aa49a"
+          },
+          "include": [
+            "mmproj-pplx-decider-flash-v1.3-BF16.gguf"
+          ]
+        },
+        {
+          "role": "locate",
+          "option": "--decider-locate",
+          "install": "default",
+          "source": {
+            "hf": "perplexity-ai/pplx-decider-flash-v1.3",
+            "revision": "3df8d577c17facbdc995536bfb65785f1582a1e6"
+          },
+          "include": [
+            "locate-span/*"
+          ],
+          "entry": "locate-span/locate_config.json"
+        }
+      ]
+    }
+  ]
+}

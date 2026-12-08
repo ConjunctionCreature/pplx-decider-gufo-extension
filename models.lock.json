@@ -1,0 +1,131 @@
+{
+  "schema": 1,
+  "models": {
+    "pplx-decider-v1.3": {
+      "weights": {
+        "source": {
+          "hf": "ConjunctionCreature/pplx-decider-v1.3-GGUF",
+          "revision": "c93cf1b743089e85217a285f80a623a5e76548ee"
+        },
+        "include": [
+          "pplx-decider-v1.3-Q8_0-bf16out.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "pplx-decider-v1.3-Q8_0-bf16out.gguf",
+            "size": 29787702208,
+            "sha256": "007a033ade4bfdbf86800671b07bc28fbeaa51f5e921c6a4aee5258bec5d1fca"
+          }
+        ]
+      },
+      "mmproj": {
+        "source": {
+          "hf": "ConjunctionCreature/pplx-decider-v1.3-GGUF",
+          "revision": "c93cf1b743089e85217a285f80a623a5e76548ee"
+        },
+        "include": [
+          "mmproj-pplx-decider-v1.3-BF16.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "mmproj-pplx-decider-v1.3-BF16.gguf",
+            "size": 931146176,
+            "sha256": "d690c2f80fa0adc89dcc9848f772daee8f0ae735a9b8d3749654530d1012e494"
+          }
+        ]
+      },
+      "locate": {
+        "source": {
+          "hf": "perplexity-ai/pplx-decider-v1.3",
+          "revision": "1e8da83870a39a7213293b152d895c69ca8182e1"
+        },
+        "include": [
+          "locate-span/*"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "locate-span/adapter.safetensors",
+            "size": 1867788384,
+            "sha256": "545deb9fc426c50749d9923858d4295f682baadbed2fbb6f88cc342f6c01972a"
+          },
+          {
+            "path": "locate-span/head.safetensors",
+            "size": 13172556,
+            "sha256": "4c5b587c7908e49c2a35b03fc22d9b91ff22a320a70e4e0a73c7265798c484e8"
+          },
+          {
+            "path": "locate-span/locate_config.json",
+            "size": 1203,
+            "sha256": "3f8665aa8c193d862792df7824653d7ab12fef6467aad03c3cd29a4727828661"
+          }
+        ]
+      }
+    },
+    "pplx-decider-flash-v1.3": {
+      "weights": {
+        "source": {
+          "hf": "ConjunctionCreature/pplx-decider-flash-v1.3-GGUF",
+          "revision": "4abc1496d4d0127bc7d6ef804b3d95ada87aa49a"
+        },
+        "include": [
+          "pplx-decider-flash-v1.3-Q8_0-bf16out.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "pplx-decider-flash-v1.3-Q8_0-bf16out.gguf",
+            "size": 5753803904,
+            "sha256": "f33a77aab620dcb9a5996a276b5762e796d0ce869ca9dfb998eb557de97e30bd"
+          }
+        ]
+      },
+      "mmproj": {
+        "source": {
+          "hf": "ConjunctionCreature/pplx-decider-flash-v1.3-GGUF",
+          "revision": "4abc1496d4d0127bc7d6ef804b3d95ada87aa49a"
+        },
+        "include": [
+          "mmproj-pplx-decider-flash-v1.3-BF16.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "mmproj-pplx-decider-flash-v1.3-BF16.gguf",
+            "size": 675569184,
+            "sha256": "809350ce63af9da48574086c5771e6b7e2f1b096fe7159258aad4117bdef0029"
+          }
+        ]
+      },
+      "locate": {
+        "source": {
+          "hf": "perplexity-ai/pplx-decider-flash-v1.3",
+          "revision": "3df8d577c17facbdc995536bfb65785f1582a1e6"
+        },
+        "include": [
+          "locate-span/*"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "locate-span/adapter.safetensors",
+            "size": 519509312,
+            "sha256": "37bd9b8106ed172e4e386d9bda701ee0e3a4644d1ab385f2ea80cd224824ee84"
+          },
+          {
+            "path": "locate-span/head.safetensors",
+            "size": 6588228,
+            "sha256": "0eaa00c0953be6ee1347ee782de7da56a0dab186a886f0fe77ce5528d8ce47ee"
+          },
+          {
+            "path": "locate-span/locate_config.json",
+            "size": 1209,
+            "sha256": "d0ecc4c89c7dcfde05d161d15dc14b0ace38757a7e30165ed6466bc94ea706fa"
+          }
+        ]
+      }
+    }
+  }
+}
