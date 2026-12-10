@@ -46,6 +46,9 @@ def workloads():
     picture = "data:image/jpeg;base64," + base64.b64encode(PICTURE.read_bytes()).decode()
     w = [(f"text ~{n} tokens, 1 yes/no question", "separate", {"state": text(n * 5 // 9), "questions": noul(1)})
          for n in (512, 2048, 8192, 30000)]
+    # 20 words make 117 tokens a pass: under 128, so the short-pass tiles run.
+    w.append(("text ~117 tokens a pass, 8 yes/no questions, separate", "separate",
+              {"state": text(20), "questions": noul(8)}))
     for mode in ("separate", "isolated"):
         w.append((f"text ~2048 tokens, 8 yes/no questions, {mode}", mode, {"state": text(1138), "questions": noul(8)}))
     w.append(("text ~2048 tokens, 1 locate question", "separate", {"state": text(1138), "questions": {

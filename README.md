@@ -14,7 +14,7 @@ Perplexity explains what the models do and how they were trained in
 [Perplexity Decider](https://www.perplexity.ai/hub/blog/perplexity-decider).
 
 - **Maintainer:** TMcManus (Conjunction Creature)
-- **gufo version:** 0.40.0 (tested), extension API 0.3.67
+- **gufo version:** 0.40.0 or newer, extension API 0.3.67
 - **Tested on:** Linux only, on an AMD Strix Halo iGPU (gfx1151)
 
 ## How it compares
@@ -124,7 +124,7 @@ gufo serve decision --model pplx-decider-v1.3-Q8_0-bf16out.gguf \
 
 `docs/how-to.md` says what each one does, under "Start gufo".
 `--decider-locate` turns on `locate` questions. On the 27B with `--context
-32768`, loading it added 3 seconds to startup and 3.4 GiB of memory, and left
+32768`, loading it added 3 seconds to startup and 1.3 GiB of memory, and left
 every other answer unchanged.
 
 `--decider-mode` is the one choice to make. Perplexity's default,
@@ -152,10 +152,10 @@ vision file and folder made for the same model.
 
 | Model | Model file | Vision file | GPU memory, `--context` 8192 | GPU memory, `--context` 32768 |
 |---|---|---|---|---|
-| pplx-decider-v1.3 | `pplx-decider-v1.3-Q8_0-bf16out.gguf`, 29.8 GB | `mmproj-pplx-decider-v1.3-BF16.gguf`, 0.93 GB | 30.6–32.5 GB | 38.2–41.9 GB |
-| pplx-decider-flash-v1.3 | `pplx-decider-flash-v1.3-Q8_0-bf16out.gguf`, 5.8 GB | `mmproj-pplx-decider-flash-v1.3-BF16.gguf`, 0.68 GB | 6.6–7.7 GB | 11.4–12.9 GB |
+| pplx-decider-v1.3 | `pplx-decider-v1.3-Q8_0-bf16out.gguf`, 29.8 GB | `mmproj-pplx-decider-v1.3-BF16.gguf`, 0.93 GB | 29.6–30.9 GB | 34.6–36.0 GB |
+| pplx-decider-flash-v1.3 | `pplx-decider-flash-v1.3-Q8_0-bf16out.gguf`, 5.8 GB | `mmproj-pplx-decider-flash-v1.3-BF16.gguf`, 0.68 GB | 6.0–6.8 GB | 9.4–10.3 GB |
 
-GPU memory is the peak above idle in `gufo decide`, measured 2026-12-06: the
+GPU memory is the peak above idle in `gufo decide`, measured 2026-12-08: the
 low end with text only, the high end with the vision file or the
 `locate-span` folder loaded.
 
@@ -183,8 +183,8 @@ nix build . --extra-experimental-features 'nix-command flakes' \
 ```
 
 Nix applies the two `--option` settings only for a trusted user; otherwise
-put them in `nix.conf`. Built and answered a request on 2026-12-08 (Linux,
-`gfx1151`; about 14 minutes with the cache).
+put them in `nix.conf`. Built and answered a request on 2026-12-09 (Linux,
+`gfx1151`; about 14 minutes with the cache the first time).
 
 ## Tests
 
@@ -195,7 +195,7 @@ against Perplexity's. `tests/README.md` says how to run it.
 ## Test results
 
 `tests/run.py` runs 13 checks on each model, with the extension installed as a
-module in gufo 0.40.0 (2026-12-08). Each check compares gufo's answers with
+module in gufo 0.40.0 (2026-12-09, version 0.1.2). Each check compares gufo's answers with
 Perplexity's code and ends in one of three results:
 
 | Result | Meaning |
@@ -215,10 +215,10 @@ weighted level is allowed 0.02 for each step between levels.
 
 | Model | Numbers | Average gap | Largest gap | Over 0.02 | Answers changed at a near tie |
 |---|---|---|---|---|---|
-| pplx-decider-v1.3 | 596 | 0.004 | 0.090, a locate span; 0.041 for any other answer | 22 (4%) | 3 |
-| pplx-decider-flash-v1.3 | 547 | 0.005 | 0.072, a locate span; 0.041 for any other answer | 35 (6%) | 4 |
+| pplx-decider-v1.3 | 596 | 0.004 | 0.090, a locate span; 0.036 for any other answer | 22 (4%) | 2 |
+| pplx-decider-flash-v1.3 | 547 | 0.005 | 0.072, a locate span; 0.047 for any other answer | 26 (5%) | 4 |
 
-Those seven changed answers are each at a near tie;
+Those six changed answers are each at a near tie;
 `tests/README.md` lists them. Flash also matches Perplexity's code run on the
 CPU on 148 of 149 requests. [docs/QUALITY.md](docs/QUALITY.md) has the details
 and what is not covered.
@@ -226,7 +226,7 @@ and what is not covered.
 ## Benchmarks
 
 On the Strix Halo, one yes/no question about 1,900 tokens of text takes
-3.4 s on the 27B and 0.54 s on Flash; about 27,500 tokens take 60 s and 13 s.
+3.4 s on the 27B and 0.54 s on Flash; about 27,500 tokens take 59 s and 13 s.
 Asking 8 questions in `isolated` mode costs little more than one.
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every workload and how they
 were measured.

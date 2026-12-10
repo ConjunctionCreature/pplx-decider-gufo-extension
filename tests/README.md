@@ -136,9 +136,10 @@ adapter accepts the published `tokenizer.json`.
 
 ## Changed confidence
 
-Measured 2026-12-08 on the Q8_0-bf16out file of each model, extension
-`372a333`, every request, command line; three runs, and a fourth on `bce7d78`
-(0.1.1), gave bit-identical numbers.
+Measured 2026-12-09 on the Q8_0-bf16out file of each model, extension
+`536ab78` (0.1.2), every request, command line. Earlier versions gave
+bit-identical numbers run after run (three runs and a fourth on 0.1.1); 0.1.2's
+16-bit input to the recurrent output multiply changed them on purpose.
 Every number is counted where gufo and Perplexity both give it: refusals are
 skipped, and a locate span counts only when both found it. A score (the
 weighted level) has its own tolerance, 0.02 for each step between levels.
@@ -149,41 +150,40 @@ Images and Limits pass with changed confidence:
 | Kind of number | How many | Average gap | Largest gap | Over its tolerance |
 |---|---|---|---|---|
 | locate span score | 146 | 0.0062 | 0.090 | 16 |
-| yes/no probability | 140 | 0.0031 | 0.041 | 3 |
-| score (weighted level) | 30 | 0.0052 | 0.030 | 0 |
-| choice confidence | 32 | 0.0038 | 0.029 | 1 |
-| score confidence | 30 | 0.0054 | 0.025 | 2 |
-| choice probability | 104 | 0.0017 | 0.020 | 0 |
-| score probability | 114 | 0.0028 | 0.016 | 0 |
+| score (weighted level) | 30 | 0.0046 | 0.036 | 0 |
+| yes/no probability | 140 | 0.0029 | 0.035 | 3 |
+| score confidence | 30 | 0.0053 | 0.030 | 2 |
+| choice confidence | 32 | 0.0038 | 0.025 | 1 |
+| choice probability | 104 | 0.0017 | 0.017 | 0 |
+| score probability | 114 | 0.0027 | 0.016 | 0 |
 
 The
 locate and short-request answers came from the older `tokenizer.json` (above),
 so treat their gaps as approximate. Perplexity's code computes in bf16, which
 may account for some of the gap; that has not been proven.
 
-On `pplx-decider-flash-v1.3`, The request, Yes/no questions, Choice questions,
-Locate questions, Several questions in one request and Images pass with changed confidence:
+On `pplx-decider-flash-v1.3`, Yes/no questions, Choice questions, Locate
+questions, Several questions in one request, Images and Limits pass with changed confidence:
 
 | Kind of number | How many | Average gap | Largest gap | Over its tolerance |
 |---|---|---|---|---|
 | locate span score | 97 | 0.0080 | 0.072 | 12 |
-| choice confidence | 32 | 0.0078 | 0.041 | 6 |
-| score (weighted level) | 30 | 0.0088 | 0.040 | 0 |
-| yes/no probability | 140 | 0.0028 | 0.040 | 2 |
-| score confidence | 30 | 0.0074 | 0.032 | 4 |
-| choice probability | 104 | 0.0041 | 0.032 | 9 |
-| score probability | 114 | 0.0037 | 0.022 | 2 |
+| choice confidence | 32 | 0.0081 | 0.047 | 5 |
+| yes/no probability | 140 | 0.0022 | 0.041 | 2 |
+| score (weighted level) | 30 | 0.0076 | 0.037 | 0 |
+| choice probability | 104 | 0.0039 | 0.035 | 4 |
+| score confidence | 30 | 0.0075 | 0.035 | 2 |
+| score probability | 114 | 0.0035 | 0.024 | 1 |
 
 Whether Flash's full-precision BF16 file closes the gap has not been checked.
 
-Answers the rules let change, every one, on 2026-12-08. Each prints as
+Answers the rules let change, every one, on 2026-12-09. Each prints as
 `pass, changed confidence`:
 
 | Model | Request | What changed |
 |---|---|---|
 | 27B | picture from a website (WebP): web content | chose "LLM quants" over "nuts"; Perplexity has the two exactly tied (0.3933 each) |
 | 27B | locate hawk timestamps | span "2026-10-25 08:15" (0.514) missing |
-| 27B | locate power numbers | span "0.06 kWh" (0.514) extra |
 | Flash | only choice; east cache check (the same question) | chose "second" over "first"; Perplexity has the two exactly tied (0.4956 each) |
 | Flash | locate cache places | span "West Cache, under the fern, south of the nest" (0.527) extra |
 | Flash | locate model names | span "8B" (0.502) extra |

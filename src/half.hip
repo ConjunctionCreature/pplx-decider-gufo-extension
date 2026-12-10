@@ -212,8 +212,9 @@ __launch_bounds__(BM * 4) __global__
                   const void* __restrict__ lora_b,
                   const short* __restrict__ lora_x, int lora_k) {
   // 256 rows x 256 tokens per block, 8 x 4 waves, 4 steps of 16 per load;
-  // or 64 x 64, 4 x 2 waves, for weights with few rows.
-  constexpr int BN = BM, BK = 4, WN = BM == 256 ? 4 : 2;
+  // 128 x 128, 4 x 4 waves, for short prompts; or 64 x 64, 4 x 2 waves, for
+  // weights with few rows.
+  constexpr int BN = BM, BK = 4, WN = BM >= 128 ? 4 : 2;
   constexpr int RW = BM * BK / 32 / WN;  // waves along the rows
   constexpr int WRS = BM / 16 / RW, WTS = BN / 16 / WN;
   __shared__ short s_a[BK][BM / 16][16][16];
@@ -459,16 +460,21 @@ void Launch(const void* w, const void* x, void* y, std::size_t batch,
   };
   // 64 rows or fewer (the locate adapter's A, the recurrent alpha and beta)
   // use 64-row tiles: a 256-row tile would be mostly empty and leave the GPU
-  // idle. The SwiGLU up projection always has many rows.
-  const bool narrow = m <= 64;
+  // idle. So do 128 tokens or fewer, with 128-wide tiles.
+  const auto by_size = [&]<bool SwiGLU, bool Lora>() {
+    if (m <= 64)
+      run.template operator()<SwiGLU, 64, Lora>();
+    else if (batch <= 128)
+      run.template operator()<SwiGLU, 128, Lora>();
+    else
+      run.template operator()<SwiGLU, 256, Lora>();
+  };
   if (gate)
-    run.template operator()<true, 256, false>();
-  else if (lora_b)
-    narrow ? run.template operator()<false, 64, true>()
-           : run.template operator()<false, 256, true>();
+    lora_b ? by_size.template operator()<true, true>()
+           : by_size.template operator()<true, false>();
   else
-    narrow ? run.template operator()<false, 64, false>()
-           : run.template operator()<false, 256, false>();
+    lora_b ? by_size.template operator()<false, true>()
+           : by_size.template operator()<false, false>();
 }
 
 }  // namespace
@@ -495,8 +501,6 @@ void HalfMultiply(GgmlType type, const void* w, const void* x, void* y,
                              " " + std::string(gufo::core::ToString(type)) +
                              " weights must be a multiple of " +
                              std::to_string(block) + " long");
-  if (lora_b && gate)
-    throw std::runtime_error("16-bit multiply: no adapter with SwiGLU");
   if (lora_b && (!lora_x || lora_k == 0 || lora_k % 64 != 0))
     throw std::runtime_error(
         "16-bit multiply: the adapter needs its input and a rank that is a "
@@ -528,27 +532,10 @@ __global__ void Round(const float* x, __half* out, std::size_t count) {
     out[i] = RoundActivation(x[i]);
 }
 
-// The same steps as HalfGemm's SwiGLU store.
-__global__ void SwiGLU(const float* gate, const float* up, __half* out,
-                       std::size_t count) {
-  const std::size_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
-  if (i >= count)
-    return;
-  const float g = gate[i];
-  const float sig = 1.0F / (1.0F + expf(-g));
-  out[i] = RoundActivation(__fmul_rn(g * sig, up[i]));
-}
-
 }  // namespace
 
 void HalfRound(const float* x, void* out, std::size_t count) {
   Round<<<(count + 255) / 256, 256>>>(x, static_cast<__half*>(out), count);
-}
-
-void HalfSwiGLU(const float* gate, const float* up, void* out,
-                std::size_t count) {
-  SwiGLU<<<(count + 255) / 256, 256>>>(gate, up, static_cast<__half*>(out),
-                                       count);
 }
 
 }  // namespace gufo::models::pplx_decider

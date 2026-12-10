@@ -53,9 +53,8 @@ difference between the two programs, not noise.
 
 `tests/run.py --image` with the extension installed into gufo 0.40.0's
 runtime image as a module, the Q8_0-bf16out file of each model, every case,
-through both `gufo decide` and `gufo serve decision`. Measured 2026-12-08,
-extension commit `bce7d78` (version 0.1.1). Earlier commits gave byte-identical
-answers in four runs on 2026-12-07 and 2026-12-08.
+through both `gufo decide` and `gufo serve decision`. Measured 2026-12-09,
+extension commit `536ab78` (version 0.1.2).
 
 | Model | Checks | Pass | Pass, changed confidence | Fail |
 | --- | ---: | ---: | ---: | ---: |
@@ -73,8 +72,8 @@ code on the CPU:
 
 | Result | Requests |
 | --- | ---: |
-| Same answers or the same refusal, every number within 0.02 | 133 |
-| Same answers, some numbers further (largest 0.086, a locate span score) | 15 |
+| Same answers or the same refusal, every number within 0.02 | 136 |
+| Same answers, some numbers further (largest 0.086, a locate span score) | 12 |
 | Different | 1 |
 | gufo's own refusal, nothing to compare (GIF, BMP, TIFF; locate without `--decider-locate`) | 12 |
 

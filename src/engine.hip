@@ -8,7 +8,6 @@
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/families/qwen/kernels/ops/token.hpp>
-#include <gufo/ext/families/qwen/kernels/prefill_quant_gemm.hpp>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -538,7 +537,7 @@ struct Engine::Impl {
   _Float16* packed = nullptr;  // keys, then values
   float* ffn_gate = nullptr;
   _Float16* ffn_up = nullptr;  // already gated, so 16-bit
-  // The next multiply's input: 16-bit for MultiplyHalf, 8-bit for MultiplyQ8.
+  // The next multiply's input, 16-bit.
   void* input = nullptr;
   // Every weight by its GGUF name, for the adapter.
   std::map<std::string, Weight*> by_name;
@@ -560,8 +559,6 @@ struct Engine::Impl {
   float* marker_row = nullptr;
   float* lora_mid = nullptr;      // A times the input
   _Float16* lora_half = nullptr;  // the same, in 16 bits
-  // The up projection before gating; after a locate pass, its rows.
-  float* ffn_up_wide = nullptr;
   // The span head for a locate pass's rows, [hidden][width] then the bias,
   // and a GPU copy of output_norm.
   float* head = nullptr;
@@ -663,23 +660,20 @@ struct Engine::Impl {
   // out = w times in; in a locate pass, plus B (A in): the LoRA change,
   // unmerged, at rank kRank. A in is rounded to 16 bits before B, and B is
   // summed in the same multiply as w.
-  void Multiply(const Weight& w, const void* in, float* out, std::size_t n,
-                std::size_t to, std::size_t from) {
+  // With `gate`, out is FP16 silu(gate) * (w times input), the adapter
+  // added before gating.
+  void Multiply(const Weight& w, const void* in, void* out, std::size_t n,
+                std::size_t to, std::size_t from,
+                const float* gate = nullptr) {
     if (!adapted || !w.lora.a) {
-      HalfMultiply(w.type, w.data, in, out, n, to, from);
+      HalfMultiply(w.type, w.data, in, out, n, to, from, gate);
       return;
     }
     constexpr auto kBf16 = gufo::core::GgmlType::kBF16;
     HalfMultiply(kBf16, w.lora.a, in, lora_mid, n, kRank, from);
     HalfRound(lora_mid, lora_half, n * kRank);
-    HalfMultiply(w.type, w.data, in, out, n, to, from, nullptr, w.lora.b,
+    HalfMultiply(w.type, w.data, in, out, n, to, from, gate, w.lora.b,
                  lora_half, kRank);
-  }
-  // out = w times input, which is 8-bit (Q8_1).
-  void MultiplyQ8(const Weight& w, float* out, std::size_t n, std::size_t to,
-                  std::size_t from) {
-    gufo::hip::LaunchBatchedQuantGEMMPreQuantized(w.type, w.data, input, out, n,
-                                                  to, from);
   }
 
   // Every token looks at every token, before and after it.
@@ -733,31 +727,17 @@ struct Engine::Impl {
                                            static_cast<int>(n), nullptr,
                                            nullptr, nullptr);
     }
-    // Gufo's 8-bit multiply can't read BF16, so full precision stays 16-bit.
-    // The adapter needs a 16-bit input too.
-    if (l.out.type == gufo::core::GgmlType::kBF16 || adapted) {
-      HalfNormGate(q, l.norm.floats(), gate_values, input, n, kValueHeads,
-                   kDim);
-      MultiplyHalf(l.out, y, n, kHidden, kInner);
-      return;
-    }
-    gufo::hip::LaunchBatchedFusedSSMPostNormGateQuantizeQ8_1(
-        q, l.norm.floats(), gate_values, input, n, kInner, kValueHeads, kDim);
-    MultiplyQ8(l.out, y, n, kHidden, kInner);
+    // 16-bit input, as every other multiply: gufo's 8-bit (Q8_1) input here
+    // put more numbers over 0.02 from Perplexity's and was no faster.
+    HalfNormGate(q, l.norm.floats(), gate_values, input, n, kValueHeads, kDim);
+    MultiplyHalf(l.out, y, n, kHidden, kInner);
   }
 
   template<class S>
   void Feedforward(const Layer& l, std::size_t n) {
     constexpr std::size_t kHidden = S::kHidden, kFfn = S::kFfn;
     Multiply(l.ffn_gate, input, ffn_gate, n, kFfn, kHidden);
-    if (adapted) {
-      // The adapter changes the up projection before gating, so no fusing.
-      Multiply(l.ffn_up, input, ffn_up_wide, n, kFfn, kHidden);
-      HalfSwiGLU(ffn_gate, ffn_up_wide, ffn_up, n * kFfn);
-    } else {
-      HalfMultiply(l.ffn_up.type, l.ffn_up.data, input, ffn_up, n, kFfn,
-                   kHidden, ffn_gate);
-    }
+    Multiply(l.ffn_up, input, ffn_up, n, kFfn, kHidden, ffn_gate);
     Multiply(l.ffn_down, ffn_up, y, n, kHidden, kFfn);
   }
 
@@ -876,7 +856,7 @@ struct Engine::Impl {
 
   // The listed rows after the final norm, Width() numbers each; with
   // `project`, the span head's outputs for each instead. Reuses ids for the
-  // row list and ffn_up_wide for the result: both are free after a pass.
+  // row list and ffn_gate for the result: both are free after a pass.
   std::vector<float> NormedRows(std::span<const std::size_t> rows,
                                 bool project) {
     const std::size_t width = project ? head_width : s.hidden;
@@ -890,10 +870,10 @@ struct Engine::Impl {
     HIP_CHECK(
         hipMemcpy(ids, list.data(), list.size() * 4, hipMemcpyHostToDevice));
     NormRows<<<list.size(), 256, s.hidden * 4>>>(
-        x, y, ids, final_norm, project ? head : nullptr, ffn_up_wide,
+        x, y, ids, final_norm, project ? head : nullptr, ffn_gate,
         static_cast<unsigned>(s.hidden), static_cast<unsigned>(width));
     HIP_CHECK(hipGetLastError());
-    HIP_CHECK(hipMemcpy(out.data(), ffn_up_wide, out.size() * 4,
+    HIP_CHECK(hipMemcpy(out.data(), ffn_gate, out.size() * 4,
                         hipMemcpyDeviceToHost));
     return out;
   }
@@ -952,8 +932,10 @@ Engine::Engine(std::shared_ptr<const gufo::core::GgufReader> reader,
                              std::to_string(m.s.hidden) + " wide");
   const auto& output = *found;
   m.output = static_cast<const std::uint16_t*>(output.data);
-  m.output_norm =
-      static_cast<const float*>(m.Find("output_norm.weight", m.s.hidden).data);
+  const auto& output_norm = m.Find("output_norm.weight", m.s.hidden);
+  if (output_norm.type != gufo::core::GgmlType::kF32)
+    throw std::runtime_error("not float32: output_norm.weight");
+  m.output_norm = static_cast<const float*>(output_norm.data);
   m.embedding =
       m.Load("token_embd.weight", output.ElementCount(), Impl::Use::kTable);
   for (std::size_t i = 0; i < m.s.layers; ++i)
@@ -963,23 +945,43 @@ Engine::Engine(std::shared_ptr<const gufo::core::GgufReader> reader,
   m.ids = static_cast<std::uint32_t*>(m.Allocate(m.capacity * 4));
   m.x = m.Buffer(m.s.hidden);
   m.y = m.Buffer(m.s.hidden);
-  m.q = m.Buffer(m.s.attention);
-  m.k = m.Buffer(kKvHeads * kHeadDim);
-  m.v = m.Buffer(kKvHeads * kHeadDim);
-  m.gate_values = m.Buffer(m.s.attention);
-  m.wide = m.Buffer(2 * m.s.attention);
-  m.mixed = m.Buffer(m.s.qkv);
-  m.alpha = m.Buffer(m.s.value_heads);
-  m.beta = m.Buffer(m.s.value_heads);
-  m.packed = static_cast<_Float16*>(
-      m.Allocate(m.capacity * 2 * kKvHeads * kHeadDim * sizeof(_Float16)));
-  m.ffn_gate = m.Buffer(m.s.ffn);
-  m.ffn_up = static_cast<_Float16*>(
-      m.Allocate(m.capacity * m.s.ffn * sizeof(_Float16)));
-  // Widest 16-bit input is the attention gate's output; 8-bit is m.s.inner.
-  m.input = m.Allocate(
-      std::max(m.capacity * m.s.attention * sizeof(_Float16),
-               gufo::hip::QuantizedActivationBytes(m.capacity, m.s.inner)));
+  // Layers run one at a time on one stream, and nothing outside a layer
+  // reads these: the attention or recurrent buffers and the feedforward's
+  // share one allocation. After a pass only NormedRows uses it (ffn_gate).
+  {
+    const std::size_t c = m.capacity, kv = kKvHeads * kHeadDim;
+    std::size_t mixer = 0, feed = 0;
+    const auto place = [](std::size_t& end, std::size_t bytes) {
+      const std::size_t at = end;
+      end += (bytes + 255) / 256 * 256;
+      return at;
+    };
+    const std::size_t q = place(mixer, c * m.s.attention * 4),
+                      k = place(mixer, c * kv * 4), v = place(mixer, c * kv * 4),
+                      gate_values = place(mixer, c * m.s.attention * 4),
+                      wide = place(mixer, c * 2 * m.s.attention * 4),
+                      mixed = place(mixer, c * m.s.qkv * 4),
+                      alpha = place(mixer, c * m.s.value_heads * 4),
+                      beta = place(mixer, c * m.s.value_heads * 4),
+                      packed = place(mixer, c * 2 * kv * 2),
+                      ffn_gate = place(feed, c * m.s.ffn * 4),
+                      ffn_up = place(feed, c * m.s.ffn * 2);
+    auto* shared = static_cast<char*>(m.Allocate(std::max(mixer, feed)));
+    m.q = reinterpret_cast<float*>(shared + q);
+    m.k = reinterpret_cast<float*>(shared + k);
+    m.v = reinterpret_cast<float*>(shared + v);
+    m.gate_values = reinterpret_cast<float*>(shared + gate_values);
+    m.wide = reinterpret_cast<float*>(shared + wide);
+    m.mixed = reinterpret_cast<float*>(shared + mixed);
+    m.alpha = reinterpret_cast<float*>(shared + alpha);
+    m.beta = reinterpret_cast<float*>(shared + beta);
+    m.packed = reinterpret_cast<_Float16*>(shared + packed);
+    m.ffn_gate = reinterpret_cast<float*>(shared + ffn_gate);
+    m.ffn_up = reinterpret_cast<_Float16*>(shared + ffn_up);
+  }
+  // Widest input: the attention gate's output or the recurrent output's.
+  m.input = m.Allocate(m.capacity * std::max(m.s.attention, m.s.inner) *
+                       sizeof(_Float16));
   m.segments = static_cast<int*>(m.Allocate(m.capacity * sizeof(int)));
   m.starts = static_cast<int*>(m.Allocate(m.capacity * sizeof(int)));
   m.spans = static_cast<int*>(m.Allocate((m.capacity + 1) * 2 * sizeof(int)));
@@ -1084,7 +1086,6 @@ void Engine::AddLora(const std::string& tensor, std::span<const float> a,
     m.lora_mid = m.Buffer(kRank);
     m.lora_half = static_cast<_Float16*>(
         m.Allocate(m.capacity * kRank * sizeof(_Float16)));
-    m.ffn_up_wide = m.Buffer(m.s.ffn);
   }
 }
 

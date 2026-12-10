@@ -359,6 +359,14 @@ std::vector<std::vector<TokenSpan>> SpanHead::Predict(
       start[i] = Dot(qs.data(), ts(i)) / scale + start_bias_;
       end[i] = Dot(qe.data(), te(i)) / scale + end_bias_;
     }
+    // A score that is not a number means the GPU pass failed, and would break
+    // the sort in Best(): no answer, as in Answer().
+    const auto finite = [](float v) { return std::isfinite(v); };
+    if (!std::isfinite(threshold) ||
+        !std::all_of(start.begin(), start.end(), finite) ||
+        !std::all_of(end.begin(), end.end(), finite))
+      throw std::runtime_error(
+          "the locate head returned a score that is not a number");
     const auto ends = Best(end);
     std::vector<TokenSpan> found;
     for (const std::size_t first : Best(start)) {

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "pplx_decider",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "api_version": ">= 0.3.67",
   "entry": "pplx_decider_register",
   "registration_target": "gufo_pplx_decider",

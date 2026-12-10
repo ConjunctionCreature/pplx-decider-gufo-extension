@@ -2,7 +2,7 @@
 
 gufo asks every extension to keep evidence of what it has proven
 (`docs/internal/extension-conformance.md` in gufo). This page lists each
-point for version 0.1.1, on gufo 0.40.0, Linux, `gfx1151`, and what shows it.
+point for version 0.1.2, on gufo 0.40.0 or newer, Linux, `gfx1151`, and what shows it.
 Gaps and failures stay in the table.
 
 | gufo asks for | State | Evidence |
@@ -28,7 +28,7 @@ Gaps and failures stay in the table.
 
 | Path | Promised | Tested |
 | --- | --- | --- |
-| Module, `gufo extension install` into gufo's runtime image | yes (README "Install") | `tests/run.py --image`, both models, 2026-12-08 (`bce7d78`): no failures |
-| Native Linux CMake, `-DGUFO_EXTENSION_DIRS` | no | 2026-12-08: `cpu-test` build, ctest `pplx_decider.no_gpu` passes; `gpu-test` build, ctest `pplx_decider.models` on Flash: 7 pass, 6 pass with changed confidence, 0 fail |
-| gufo's Nix package | yes (README "Install") | 2026-12-08: `nix build` of `flake.nix` (gufo's extension template, gufo 0.40.0) at `eab1f91` builds, with gufo's binary cache (`gufo.cachix.org`); the built `gufo diagnose --section extensions` lists `pplx_decider` 0.1.1 at that commit, not dirty. It answered a yes/no request on Flash on the GPU (`gufo decide`, 94 ms); the full tests have not run through it |
+| Module, `gufo extension install` into gufo's runtime image | yes (README "Install") | `tests/run.py --image`, both models, 2026-12-09 (`536ab78`, 0.1.2): no failures |
+| Native Linux CMake, `-DGUFO_EXTENSION_DIRS` | no | 2026-12-08, version 0.1.1: `cpu-test` build, ctest `pplx_decider.no_gpu` passes; `gpu-test` build, ctest `pplx_decider.models` on Flash: 7 pass, 6 pass with changed confidence, 0 fail |
+| gufo's Nix package | yes (README "Install") | 2026-12-09: `nix build` of `flake.nix` (gufo's extension template, gufo 0.40.0) at `536ab78` builds, with gufo's binary cache (`gufo.cachix.org`); the built `gufo diagnose --section extensions` lists `pplx_decider` 0.1.2 at that commit, not dirty. It answered the README's example request on Flash on the GPU (`gufo decide`, 91 ms); the full tests have not run through it |
 | Windows ZIP | no (Linux only) | no |

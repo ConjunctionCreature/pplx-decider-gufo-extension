@@ -4,6 +4,27 @@ All notable changes to this extension. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-09
+
+### Fixed
+
+- A locate score that is not a number now fails the request with an error,
+  as yes/no, choice and score answers already did, instead of being sorted.
+- A model file whose `output_norm.weight` is not float32 is refused at load
+  (`not float32: output_norm.weight`) instead of being read as float32.
+
+### Changed
+
+- Less GPU memory: at `--context` 32768, 1.4 to 2.9 GB less on Flash and
+  2.4 to 5.7 GB less on the 27B, the most with `--decider-locate`. Answers
+  are unchanged, bit for bit.
+- Faster on short prompts: on Flash, 8 questions about a 117-token text take
+  0.36 s instead of 0.54 s. Passes longer than 128 tokens are unchanged.
+  Answers are unchanged, bit for bit.
+- Closer to Perplexity's answers on 8-bit (Q8_0) files without the locate
+  adapter: on Flash Q8_0, 14 numbers are more than 0.02 from Perplexity's
+  instead of 23 (locate scores aside), and long prompts are about 1% faster.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed
