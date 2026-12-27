@@ -49,6 +49,7 @@ public:
   std::size_t Width() const;
   std::size_t Layers() const;
   std::size_t ValuesPerKey() const;
+  std::size_t Vocab() const;
   // A locate pass: the isolated layout with the locate adapter. For each row
   // in `document`, the span head's outputs; for each row in `markers`, the
   // last hidden state after the final norm, Width() numbers. Call

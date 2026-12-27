@@ -21,25 +21,47 @@
         "type": "github"
       }
     },
+    "donnerkeule": {
+      "inputs": {
+        "nixpkgs": [
+          "gufo",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797532506,
+        "narHash": "sha256-AK2LO1PDqMlPmYzDBuo4kMjSc7q+x+twR2NsgafY+L0=",
+        "owner": "gufo-org",
+        "repo": "donnerkeule",
+        "rev": "bc3fee1dad2a383a54b16dc75a786392f2c69dfe",
+        "type": "github"
+      },
+      "original": {
+        "owner": "gufo-org",
+        "repo": "donnerkeule",
+        "type": "github"
+      }
+    },
     "gufo": {
       "inputs": {
         "audio-cpp": "audio-cpp",
+        "donnerkeule": "donnerkeule",
         "nixpkgs": "nixpkgs",
         "nixpkgs-rocm10": "nixpkgs-rocm10",
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796386482,
-        "narHash": "sha256-XjLgKkV+xOYWYCCgNml8bxA96zAwkPXLPqoy6dAbGxE=",
+        "lastModified": 1798139412,
+        "narHash": "sha256-6oejFKYvX9XdrKUeuSqmnrA6KvQ7hHx/GuC5jHHpazw=",
         "owner": "gufo-org",
         "repo": "gufo",
-        "rev": "37f2000f4a46aea9a63e481c1fa26c7b014d4f21",
+        "rev": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
         "type": "github"
       },
       "original": {
         "owner": "gufo-org",
         "repo": "gufo",
-        "rev": "37f2000f4a46aea9a63e481c1fa26c7b014d4f21",
+        "rev": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
         "type": "github"
       }
     },
@@ -88,11 +110,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1793610678,
-        "narHash": "sha256-5V08BokWHSUU962Kcr/uSTWyy+1NqB7pjuyqjqXTqQU=",
+        "lastModified": 1796551691,
+        "narHash": "sha256-6bXEjVZ9ZLtXiCQEyTBYIllCpCq3DokJT1bHLCYoWbw=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "6b29b8e8d3cc8ebda9342fbbcc7ac06eff58e2fb",
+        "rev": "3634862b2b099c01fad1fad1be7896458f22a279",
         "type": "github"
       },
       "original": {

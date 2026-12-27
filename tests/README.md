@@ -13,7 +13,10 @@ and that the answer shown is Perplexity's.
 |---|---|
 | `fixtures/cases/<section>.jsonl` | one case per line: its name, how gufo is started (`setup`), the request, Perplexity's answer on the 27B (`perplexity`) and on Flash (`flash`), and gufo's refusal reason if gufo refuses it |
 | `fixtures/pictures/` | the pictures some cases send; the test puts each in its request as a `data:image/...;base64,` link |
-| `run.py` | the test |
+| `run.py` | the end-to-end test |
+| `unit_test.cpp` | fast CPU-only C++ unit tests for protocol parsing, locate helpers, image resizing and probing (ctest, below) |
+| `w4a4_test.cpp` | GPU unit tests for the int4 kernels against exact CPU math (ctest, below) |
+| `half_test.cpp` | GPU unit tests for the 16-bit kernels: the paired gate and up multiply against the two-call one, and the grouped multiply against one call per weight, bit for bit (ctest, below) |
 | `no_gpu.cmake` | the check for a gufo built without GPU code (ctest, below) |
 | `bench.py` | timing, not a test: `docs/BENCHMARKS.md` |
 
@@ -40,7 +43,7 @@ the image with podman; the checkout must have no uncommitted changes, and the
 first lines name the image and the commit:
 
 ```sh
-uv run tests/run.py --image ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:5879bce86eafb25d8fcd2e60098461487b44084f5d31fd932ebf772038e7afec \
+uv run tests/run.py --image ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:1a01863b63d4342e5c0f2ca0fc2be33e152421cee1f3f1ffc2b1a37603d25946 \
   --model pplx-decider-v1.3-Q8_0-bf16out.gguf \
   --mmproj mmproj-pplx-decider-v1.3-BF16.gguf \
   --locate pplx-decider-v1.3/locate-span
@@ -68,12 +71,14 @@ sha256) and the model file that were tested.
 ## With ctest
 
 Built into gufo from source (`-DGUFO_EXTENSION_DIRS=<this repo>` with
-`BUILD_TESTING` on), the extension adds one ctest entry, depending on the
-build:
+`BUILD_TESTING` on), the extension adds these ctest entries:
 
 | gufo build | Entry | What it checks |
 |---|---|---|
+| `cpu-test` and `gpu-test` | `pplx_decider.unit` | pure-CPU C++ unit tests for `protocol.cpp`, `locate.cpp`, `image.cpp` and `probe.cpp` (no GPU or weights needed) |
 | `cpu-test` preset (no GPU code) | `pplx_decider.no_gpu` | gufo lists this extension and reports the `pplx-decider` provider unavailable, with a reason that names the missing GPU support |
+| `gpu-test` preset | `pplx_decider.w4a4` | the int4 kernels (`src/w4a4.hip`) give what exact CPU math gives: the rotation and 4-bit rounding at both model widths, and the int4 multiply at tile edges, with and without the gate and the adapter; seconds, no model files |
+| `gpu-test` preset | `pplx_decider.half` | the paired feedforward multiply (`HalfMultiplyPair` in `src/half.hip`) gives the same bits as the gate then the SwiGLU up, at tile edges, and the grouped multiply (`HalfMultiplyGroup`) the same bits as one `HalfMultiply` per weight; seconds, no model files |
 | `gpu-test` preset | `pplx_decider.models` | `run.py` with that gufo; it reads the model paths from `PPLX_DECIDER_MODEL`, `PPLX_DECIDER_MMPROJ` and `PPLX_DECIDER_LOCATE`, and is skipped without them |
 
 ```sh
@@ -105,7 +110,9 @@ reason, marked `"ours": true` in the case file:
 - a few broken requests crash Perplexity's code instead of being refused;
 - a locate question sent to a gufo started without `--decider-locate`
   (Perplexity's code always loads the locate adapter);
-- a picture in GIF, BMP or TIFF, which Perplexity reads and gufo refuses.
+- a picture in GIF, BMP or TIFF, which Perplexity reads and gufo refuses;
+- gufo's request caps (more than 128 questions, more than 16 images, and
+  images that exceed `--context` before decoding finishes).
 
 A phone photo stored on its side is checked against Perplexity's answer to an
 upright copy, because gufo turns it upright and Perplexity doesn't.
@@ -136,10 +143,9 @@ adapter accepts the published `tokenizer.json`.
 
 ## Changed confidence
 
-Measured 2026-12-09 on the Q8_0-bf16out file of each model, extension
-`536ab78` (0.1.2), every request, command line. Earlier versions gave
-bit-identical numbers run after run (three runs and a fourth on 0.1.1); 0.1.2's
-16-bit input to the recurrent output multiply changed them on purpose.
+Measured 2026-12-24 on each model's Q8_0-bf16out and int4 files, extension
+`5c62ab3` on gufo 0.45.0 (the same answers, byte for byte, as `787f38d` on
+gufo 0.40.0), every request, command line.
 Every number is counted where gufo and Perplexity both give it: refusals are
 skipped, and a locate span counts only when both found it. A score (the
 weighted level) has its own tolerance, 0.02 for each step between levels.
@@ -149,12 +155,12 @@ Images and Limits pass with changed confidence:
 
 | Kind of number | How many | Average gap | Largest gap | Over its tolerance |
 |---|---|---|---|---|
-| locate span score | 146 | 0.0062 | 0.090 | 16 |
+| locate span score | 146 | 0.0062 | 0.089 | 16 |
 | score (weighted level) | 30 | 0.0046 | 0.036 | 0 |
-| yes/no probability | 140 | 0.0029 | 0.035 | 3 |
+| yes/no probability | 140 | 0.0029 | 0.036 | 3 |
 | score confidence | 30 | 0.0053 | 0.030 | 2 |
-| choice confidence | 32 | 0.0038 | 0.025 | 1 |
-| choice probability | 104 | 0.0017 | 0.017 | 0 |
+| choice confidence | 32 | 0.0037 | 0.025 | 1 |
+| choice probability | 104 | 0.0016 | 0.017 | 0 |
 | score probability | 114 | 0.0027 | 0.016 | 0 |
 
 The
@@ -167,17 +173,17 @@ questions, Several questions in one request, Images and Limits pass with changed
 
 | Kind of number | How many | Average gap | Largest gap | Over its tolerance |
 |---|---|---|---|---|
-| locate span score | 97 | 0.0080 | 0.072 | 12 |
-| choice confidence | 32 | 0.0081 | 0.047 | 5 |
+| locate span score | 97 | 0.0080 | 0.074 | 11 |
+| choice confidence | 32 | 0.0081 | 0.048 | 5 |
 | yes/no probability | 140 | 0.0022 | 0.041 | 2 |
 | score (weighted level) | 30 | 0.0076 | 0.037 | 0 |
-| choice probability | 104 | 0.0039 | 0.035 | 4 |
+| choice probability | 104 | 0.0038 | 0.036 | 4 |
 | score confidence | 30 | 0.0075 | 0.035 | 2 |
 | score probability | 114 | 0.0035 | 0.024 | 1 |
 
 Whether Flash's full-precision BF16 file closes the gap has not been checked.
 
-Answers the rules let change, every one, on 2026-12-09. Each prints as
+Answers the rules let change on the Q8_0-bf16out files, every one, on 2026-12-24. Each prints as
 `pass, changed confidence`:
 
 | Model | Request | What changed |
@@ -189,3 +195,40 @@ Answers the rules let change, every one, on 2026-12-09. Each prints as
 | Flash | locate model names | span "8B" (0.502) extra |
 
 Only the Q8_0-bf16out file is held to these rules. Smaller files drift further.
+
+## The int4 files
+
+The int4 files are not held to these rules; `tests/run.py` on them, 2026-12-24:
+
+- `pplx-decider-v1.3-int4`: 3 checks pass, 9 pass with changed confidence,
+  and Locate questions fails. Spans go missing or appear, clear ones included:
+  "2026-10-16 07:22" (Perplexity 0.94) is missing from the hawk timestamps.
+- `pplx-decider-flash-v1.3-int4`: 4 pass, 6 pass with changed confidence, and
+  3 fail. Yes/no questions: in "crow signal" the choice question picks
+  "winter" (0.90), where Perplexity picks "hawk" (0.51). Locate questions: spans
+  go missing or appear, such as "Top Crown" (0.98) in "locate raided by".
+  Limits: yes/no numbers on long split requests move by up to 0.098.
+
+On `pplx-decider-v1.3-int4`:
+
+| Kind of number | How many | Average gap | Largest gap | Over its tolerance |
+|---|---|---|---|---|
+| locate span score | 134 | 0.0577 | 0.389 | 56 |
+| score confidence | 30 | 0.0394 | 0.227 | 16 |
+| score (weighted level) | 30 | 0.0540 | 0.226 | 13 |
+| score probability | 114 | 0.0227 | 0.214 | 39 |
+| choice probability | 104 | 0.0144 | 0.121 | 25 |
+| choice confidence | 32 | 0.0266 | 0.117 | 12 |
+| yes/no probability | 140 | 0.0194 | 0.113 | 40 |
+
+On `pplx-decider-flash-v1.3-int4`:
+
+| Kind of number | How many | Average gap | Largest gap | Over its tolerance |
+|---|---|---|---|---|
+| choice confidence | 32 | 0.0861 | 0.513 | 16 |
+| choice probability | 104 | 0.0418 | 0.473 | 36 |
+| locate span score | 75 | 0.0520 | 0.387 | 27 |
+| score (weighted level) | 30 | 0.0581 | 0.171 | 14 |
+| score confidence | 30 | 0.0489 | 0.171 | 20 |
+| score probability | 114 | 0.0250 | 0.166 | 48 |
+| yes/no probability | 140 | 0.0132 | 0.157 | 28 |

@@ -52,8 +52,10 @@ void DeviceInput::Configure(std::shared_ptr<const Prompt> prompt,
 
 void DeviceInput::RestoreLayout(const RopeLayout& layout, hipStream_t stream) {
   layout.Validate(std::numeric_limits<std::int32_t>::max());
-  if (layout == layout_ && (descriptor_ != nullptr || layout.images.empty()))
+  if (!stale_ && layout == layout_ &&
+      (descriptor_ != nullptr || layout.images.empty()))
     return;
+  stale_ = true;
   const auto length = layout.PrefixLength();
   if (descriptor_ == nullptr)
     Check(hipMalloc(&descriptor_, sizeof(DeviceRope)));
@@ -80,6 +82,7 @@ void DeviceInput::RestoreLayout(const RopeLayout& layout, hipStream_t stream) {
                        hipMemcpyHostToDevice, stream));
   Check(hipStreamSynchronize(stream));
   layout_ = layout;
+  stale_ = false;
 }
 
 void DeviceInput::Inject(float* hidden, std::uint32_t position,

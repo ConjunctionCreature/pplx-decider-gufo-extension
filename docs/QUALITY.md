@@ -4,8 +4,8 @@
 request in the tests, except on an edge: a choice between two options
 Perplexity scores exactly the same (one request on the 27B, two on Flash), and
 a locate span scored within 0.03 of the 0.5 cut-off (two on the 27B, two on
-Flash). Some numbers sit more than 0.02 from Perplexity's (largest 0.090 on
-the 27B and 0.072 on Flash, both locate span scores), so those sections
+Flash). Some numbers sit more than 0.02 from Perplexity's (largest 0.089 on
+the 27B and 0.074 on Flash, both locate span scores), so those sections
 pass with changed confidence. gufo's numbers are bit-identical from run to run. Against
 Perplexity's code run on the CPU instead of the GPU, Flash gives the same
 answer on 148 of 149 requests.**
@@ -51,10 +51,10 @@ difference between the two programs, not noise.
 
 ## Results
 
-`tests/run.py --image` with the extension installed into gufo 0.40.0's
+`tests/run.py --image` with the extension installed into gufo 0.45.0's
 runtime image as a module, the Q8_0-bf16out file of each model, every case,
-through both `gufo decide` and `gufo serve decision`. Measured 2026-12-09,
-extension commit `536ab78` (version 0.1.2).
+through both `gufo decide` and `gufo serve decision`. Measured 2026-12-24,
+extension commit `5c62ab3`.
 
 | Model | Checks | Pass | Pass, changed confidence | Fail |
 | --- | ---: | ---: | ---: | ---: |
@@ -67,7 +67,7 @@ answer the near-tie rules changed are in `tests/README.md` ("Changed confidence"
 ## Against the CPU
 
 Flash only, 161 distinct requests (most of the 175 cases in the tests). gufo's
-answers from the run above, judged with the same rules against Perplexity's
+answers from version 0.1.2 (2026-12-09), judged with the same rules against Perplexity's
 code on the CPU:
 
 | Result | Requests |
@@ -94,11 +94,12 @@ either program.
 - The 27B against a CPU reference: Perplexity's code needs about 54 GB of
   memory for it on the CPU, and the test machine leaves the CPU about 30 GB
   (the rest of its 128 GB is set aside for the GPU).
-- Cancellation. gufo 0.40.0's decision interface has no way to stop a request
+- Cancellation. gufo's decision interface has no way to stop a request
   that has started, so no decision extension can. Measured on Flash and on
   gufo's own d1-Omni-2B: a request whose client hung up ran to the end, and the
   next request waited for it.
 - Other GPUs, Windows, and gufo's Nix package. Only Linux on gfx1151 is
   claimed.
-- Model files smaller than Q8_0-bf16out. They drift further, and nothing holds
-  them to these rules.
+- The int4 files, and any other file smaller than Q8_0-bf16out. They drift
+  further, and nothing holds them to these rules; `tests/README.md` ("The
+  int4 files") has what the int4 files change.

@@ -16,6 +16,8 @@ namespace {
 constexpr std::string_view kPrefix = "language_model.layers.";
 constexpr std::string_view kDown = ".lora_a";
 constexpr std::string_view kUp = ".lora_b";
+// The engine's LoRA kernels run at this rank only.
+constexpr std::size_t kRank = 64;
 
 // What the GGUF calls a module, and where its value heads were reordered.
 enum class Heads { kNone, kUp, kUpAfterKeys, kDown };
@@ -38,8 +40,8 @@ constexpr std::array kTensors = {
     Module{"mlp.up_proj", "ffn_up", Heads::kNone},
     Module{"mlp.down_proj", "ffn_down", Heads::kNone},
 };
-// Queries and keys come before the values in in_proj_qkv.
-constexpr std::size_t kKeyRows = 2 * 2048;
+// Queries and keys come before the values in in_proj_qkv: 2 * 16 heads * 128.
+constexpr std::size_t kKeyRows = 2 * kKeyHeads * kRecurrentHeadDim;
 
 }  // namespace
 
@@ -62,12 +64,13 @@ LocateAdapter::LocateAdapter(Engine& engine,
   const double rank = number(lora, "rank");
   // The values this code was written for.
   if (config.member_str("format") != "pplx-decider-locate-span-v1" ||
-      rank < 1 || number(lora, "alpha") != rank ||
+      rank != kRank || number(lora, "alpha") != rank ||
       number(lora, "layers") != 0 ||
       number(head, "width") != SpanHead::kWidth ||
-      number(head, "max_span") != 128 || number(head, "proposals") != 128 ||
-      number(config.find("thresholds"), "default") != 0.5 || !marker ||
-      !marker->is_number() || marker->as_double() < 0 ||
+      number(head, "max_span") != SpanHead::kMaxSpan ||
+      number(head, "proposals") != SpanHead::kProposals ||
+      number(config.find("thresholds"), "default") != SpanHead::kCutoff ||
+      !marker || !marker->is_number() || marker->as_double() < 0 ||
       marker->as_double() >= 4294967296.0 ||
       marker->as_double() !=
           static_cast<double>(static_cast<std::uint32_t>(marker->as_double())))
@@ -103,6 +106,11 @@ LocateAdapter::LocateAdapter(Engine& engine,
                                       &gufo::safetensors::Tensor::name);
     if (up == weights.header().tensors.end())
       throw std::runtime_error("no tensor " + other);
+    // A is [rank][in] and B is [out][rank]; a zero size would divide by zero
+    // in the reorders below.
+    if (down.shape[0] != kRank || down.shape[1] == 0 || up->shape.size() != 2 ||
+        up->shape[0] == 0 || up->shape[1] != kRank)
+      throw std::runtime_error("unexpected shape for " + down.name);
     auto a = weights.Read(down);
     auto b = weights.Read(*up);
     if (known->heads == Heads::kUp)

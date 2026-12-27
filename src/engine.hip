@@ -5,16 +5,21 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/families/qwen/kernels/ops/token.hpp>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "engine.hpp"
+#include "gpu_common.hpp"
 #include "half.hpp"
 #include "vision/device_input.hpp"
+#include "w4a4.hpp"
 
 namespace gufo::models::pplx_decider {
 namespace {
@@ -76,189 +81,275 @@ __global__ void HeadNorm(float* x, const float* weight) {
   row[threadIdx.x] *= weight[threadIdx.x] * scale;
 }
 
-using Half16 = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
-using Float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
-
-// Rounds keys and values to 16 bits, with zeros up to a multiple of 32 tokens.
-__global__ void PackKeysValues(const float* k, const float* v, _Float16* keys,
-                               _Float16* values, std::size_t tokens,
-                               std::size_t padded) {
-  constexpr std::size_t kWidth = kKvHeads * kHeadDim;
-  const std::size_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
-  if (i >= padded * kWidth)
-    return;
-  const bool live = i < tokens * kWidth;
-  keys[i] = live ? static_cast<_Float16>(k[i]) : _Float16{0};
-  values[i] = live ? static_cast<_Float16>(v[i]) : _Float16{0};
+// Single-instruction hardware base-2 exponential (matches gfx1151 SFU v_exp_f32
+// and avoids OCML software range-reduction VGPR pressure in AttentionKernel).
+__device__ __forceinline__ float FastExp2(float x) {
+  float y;
+  asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+  return y;
 }
 
-__device__ Half16 LoadHalf16(const _Float16* p) {
+// Packs FP32 keys and values ([tokens][kKvHeads][kHeadDim]) into 16-bit
+// WMMA-native 16x16 tiles, zero-padded to `padded` (a multiple of 32 tokens):
+//   keys:   [kv_head][key_tile][dim_chunk][key_in_16][dim_in_16]
+//   values: [kv_head][key_tile][dim_chunk][dim_in_16][key_in_16] (transposed)
+// Pre-transposing values eliminates uncoalesced strided reads and scalar LDS
+// transposes inside AttentionKernel. Specialized for kHeadDim == 256 and
+// kKvHeads == 4 (both pplx-decider shapes). One 256-thread block packs one
+// (kt, kv) tile of 16 keys x 256 columns.
+__global__ __launch_bounds__(256) void PackKeysValues(
+    const float* __restrict__ k, const float* __restrict__ v,
+    _Float16* __restrict__ keys, _Float16* __restrict__ values,
+    std::size_t tokens, std::size_t padded) {
+  static_assert(kHeadDim == 256 && kKvHeads == 4);
+  __shared__ __align__(16) _Float16 sv[16][kHeadDim + 8];
+  const std::size_t kt = blockIdx.x;
+  const std::size_t kv = blockIdx.y;
+  const std::size_t nkt = padded / 16;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int col4 = tid & 63;  // float4 index along kHeadDim (0..63)
+  const int key0 = tid >> 6;  // 0..3
+  const int dc = col4 >> 2;   // 16-wide dim chunk (0..15)
+  const int sub4 = col4 & 3;  // 0..3 within dim chunk
+#pragma unroll
+  for (int step = 0; step < 4; ++step) {
+    const int kk = key0 + (step * 4);
+    const std::size_t tok = (kt * 16) + kk;
+    float4 kf = {0.0F, 0.0F, 0.0F, 0.0F};
+    float4 vf = {0.0F, 0.0F, 0.0F, 0.0F};
+    if (tok < tokens) {
+      const std::size_t src = (((tok * kKvHeads) + kv) * kHeadDim) + (col4 * 4);
+      kf = *reinterpret_cast<const float4*>(k + src);
+      vf = *reinterpret_cast<const float4*>(v + src);
+    }
+    union {
+      _Float16 h[4];
+      std::uint64_t u;
+    } kh, vh;
+    kh.h[0] = static_cast<_Float16>(kf.x);
+    kh.h[1] = static_cast<_Float16>(kf.y);
+    kh.h[2] = static_cast<_Float16>(kf.z);
+    kh.h[3] = static_cast<_Float16>(kf.w);
+    vh.h[0] = static_cast<_Float16>(vf.x);
+    vh.h[1] = static_cast<_Float16>(vf.y);
+    vh.h[2] = static_cast<_Float16>(vf.z);
+    vh.h[3] = static_cast<_Float16>(vf.w);
+    const std::size_t tile_base = ((((kv * nkt) + kt) * 16) + dc) * 256;
+    *reinterpret_cast<std::uint64_t*>(keys + tile_base + (kk * 16) +
+                                      (sub4 * 4)) = kh.u;
+    *reinterpret_cast<std::uint64_t*>(&sv[kk][col4 * 4]) = vh.u;
+  }
+  __syncthreads();
+  const int out_dc = tid >> 4;
+  const int out_d = tid & 15;
+  const int full_d = (out_dc * 16) + out_d;
   union {
-    Half16 all;
-    uint4 half[2];
-  } u;
-  u.half[0] = reinterpret_cast<const uint4*>(p)[0];
-  u.half[1] = reinterpret_cast<const uint4*>(p)[1];
-  return u.all;
+    _Float16 h[16];
+    uint4 u[2];
+  } outv;
+#pragma unroll
+  for (int kk = 0; kk < 16; ++kk)
+    outv.h[kk] = sv[kk][full_d];
+  const std::size_t tile_base = ((((kv * nkt) + kt) * 16) + out_dc) * 256;
+  auto* dst = reinterpret_cast<uint4*>(values + tile_base + (out_d * 16));
+  dst[0] = outv.u[0];
+  dst[1] = outv.u[1];
 }
 
-// Two-way attention on the GPU's matrix cores, adapted from the DiffusionGemma
-// extension's attention.hip (MIT, gufo contributors and
-// diffusiongemma-gufo-extension contributors).
+// Cooperative Split-D4 bidirectional FlashAttention on matrix cores.
+// Specialized for kHeadDim == 256 and kKvHeads == 4 (enforced by
+// static_assert).
 //
-// A block computes 64 queries of one head and walks the keys 32 at a time, so
-// each read of the keys and values serves 64 queries. Wave w holds 16 queries
-// (w % 4) and half of the head's 256 columns (w / 4): it computes half of each
-// score and half of each result. The running softmax sits in shared memory, so
-// no score is ever written to main memory. Inputs and weights have 16 bits;
-// scores, sums and results have 32.
+// A 128-thread block (4 waves) computes 32 queries of one head and walks the
+// pre-packed keys and values 32 at a time (`padded` must be a multiple of 32).
+// Wave `part` (0..3) owns 64 of the head's 256 columns and holds all 32 queries
+// of its slice in registers (`q[2][4]`), issuing 2 WMMAs per K or V fragment
+// load directly from L1/MALL with zero register spilling, ~20 KB LDS and two
+// barriers per 32-key tile. Inputs and weights are 16-bit; scores, softmax
+// stats and output accumulators are 32-bit.
 template<class S>
-__global__ __launch_bounds__(256)
-    __attribute__((amdgpu_waves_per_eu(4))) void AttentionKernel(
-        const float* query, const _Float16* keys, const _Float16* values,
-        float* out, std::size_t tokens, std::size_t padded,
-        const int* segments) {
+__global__ __launch_bounds__(128) void AttentionKernel(
+    const float* __restrict__ query, const _Float16* __restrict__ keys,
+    const _Float16* __restrict__ values, float* __restrict__ out,
+    std::size_t tokens, std::size_t padded, const int* __restrict__ segments) {
+  static_assert(kHeadDim == 256 && kKvHeads == 4);
   constexpr std::size_t kHeads = S::kHeads;
-  constexpr int kQueries = 64;
-  constexpr int kTile = 32;  // keys per step
-  constexpr int kSlice = kHeadDim / 2;
-  constexpr int kChunks = kSlice / 16;
-  constexpr int kLoads = kTile * kHeadDim / 8 / 256;  // 16-byte reads per lane
-  // The paddings avoid bank conflicts.
-  __shared__ __align__(16) _Float16 k_tile[kTile][kHeadDim + 8];
-  __shared__ __align__(16) _Float16 v_tile[kHeadDim][kTile + 8];
+  constexpr int kQueries = 32;
+  constexpr int kTile = 32;  // keys per step (2 x 16-key sub-tiles)
+  constexpr int kSub = kTile / 16;
+  constexpr int kDChunks = (kHeadDim / 4) / 16;  // 4 chunks = 64 columns/wave
+  constexpr float kLog2E = 1.4426950408889634F;
+  constexpr float kScaleLog2E = (1.0F / 16.0F) * kLog2E;  // 1/sqrt(256) * log2e
+
+  // +1 float avoids bank conflicts on partial; +8 half keeps rows 16B-aligned.
+  __shared__ float partial[4][kQueries][kTile + 1];
   __shared__ __align__(16) _Float16 weights[kQueries][kTile + 8];
-  __shared__ float partial[2][kQueries][kTile + 1];
   __shared__ float best[kQueries], sum[kQueries], shrink[kQueries];
-  const int tid = threadIdx.x;
-  const int lane = tid % 32;
-  const int group = (tid / 32) % 4;
-  const int part = tid / 128;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int part = tid >> 5;  // 0..3 (64-column slice)
+  const int lane = tid & 31;
+  const int sl = lane & 15;
+  const int hi = lane >> 4;
   const std::size_t head = blockIdx.y;
   const std::size_t kv_head = head / (kHeads / kKvHeads);
   const std::size_t first = blockIdx.x * kQueries;
-  const auto query_row = [&](int q) {
-    return ((((first + q) * kHeads) + head) * kHeadDim) + (part * kSlice);
-  };
+
   if (tid < kQueries) {
     best[tid] = -INFINITY;
     sum[tid] = 0.0F;
   }
 
-  Half16 q[kChunks] = {};
-  const int own = (group * 16) + (lane % 16);
-  if (first + own < tokens)
-    for (int c = 0; c < kChunks; ++c)
-      for (int i = 0; i < 16; ++i)
-        q[c][i] = static_cast<_Float16>(query[query_row(own) + (c * 16) + i]);
-  Float8 result[kChunks] = {};
+  v16h q[2][kDChunks] = {};
+#pragma unroll
+  for (int m = 0; m < 2; ++m) {
+    const std::size_t tok = first + (m * 16) + sl;
+    if (tok < tokens) {
+      const float* qp =
+          query + ((((tok * kHeads) + head) * kHeadDim) + (part * 64));
+#pragma unroll
+      for (int c = 0; c < kDChunks; ++c)
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+          q[m][c][i] = static_cast<_Float16>(qp[(c * 16) + i]);
+    }
+  }
 
-  // The next keys and values load while the current ones are used.
-  uint4 k_next[kLoads], v_next[kLoads];
-  const auto fetch = [&](std::size_t base) {
-    for (int l = 0; l < kLoads; ++l) {
-      const int i = (l * 256) + tid;
-      const auto at = [&](int key, int column) {
-        return ((((base + key) * kKvHeads) + kv_head) * kHeadDim) +
-               (column * 8);
-      };
-      k_next[l] = *reinterpret_cast<const uint4*>(
-          keys + at(i / (kHeadDim / 8), i % (kHeadDim / 8)));
-      // Neighbouring lanes take neighbouring keys, so the transposed writes
-      // below hit different banks.
-      v_next[l] =
-          *reinterpret_cast<const uint4*>(values + at(i % kTile, i / kTile));
-    }
-  };
-  fetch(0);
-  for (std::size_t base = 0; base < padded; base += kTile) {
-    __syncthreads();
-    for (int l = 0; l < kLoads; ++l) {
-      const int i = (l * 256) + tid;
-      *reinterpret_cast<uint4*>(
-          &k_tile[i / (kHeadDim / 8)][(i % (kHeadDim / 8)) * 8]) = k_next[l];
-      const auto* v = reinterpret_cast<const _Float16*>(&v_next[l]);
-      for (int j = 0; j < 8; ++j)
-        v_tile[((i / kTile) * 8) + j][i % kTile] = v[j];
-    }
-    __syncthreads();
-    if (base + kTile < padded)
-      fetch(base + kTile);
+  v8f result[2][kDChunks] = {};
+  const std::size_t nkt = padded / 16;
+  const _Float16* k_kv = keys + (kv_head * nkt * 16 * 256);
+  const _Float16* v_kv = values + (kv_head * nkt * 16 * 256);
+  const int row = tid >> 2;  // softmax query row (4 lanes per row)
+  // Isolated layout: a question sees the context and itself; the context sees
+  // everything. Without segments every token sees every token.
+  const int own_segment =
+      segments && first + row < tokens ? segments[first + row] : -1;
 
-    for (int h = 0; h < kTile / 16; ++h) {
-      Float8 scores = {};
-      for (int c = 0; c < kChunks; ++c)
-        scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-            q[c],
-            LoadHalf16(
-                &k_tile[(h * 16) + (lane % 16)][(part * kSlice) + (c * 16)]),
-            scores);
-      for (int i = 0; i < 8; ++i)
-        partial[part][(group * 16) + (2 * i) + (lane / 16)]
-               [(h * 16) + (lane % 16)] = scores[i];
+  for (std::size_t kt0 = 0; kt0 < nkt; kt0 += kSub) {
+#pragma unroll 1
+    for (int h = 0; h < kSub; ++h) {
+      v8f sc0 = {};
+      v8f sc1 = {};
+#pragma unroll
+      for (int c = 0; c < kDChunks; ++c) {
+        const v16h kf = LoadHalf16(
+            k_kv + ((((kt0 + h) * 16) + (part * 4) + c) * 256) + (sl * 16));
+        sc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q[0][c], kf, sc0);
+        sc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q[1][c], kf, sc1);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        partial[part][(2 * i) + hi][(h * 16) + sl] = sc0[i];
+        partial[part][16 + (2 * i) + hi][(h * 16) + sl] = sc1[i];
+      }
     }
+    // Barrier 1: partial is ready, and all waves finished reading previous
+    // iteration's weights/shrink.
     __syncthreads();
 
     // Softmax: four lanes per query, eight keys per lane.
     {
-      const int row = tid / 4;
-      const int offset = (tid % 4) * 8;
-      const float scale = 1.0F / sqrtf(float{kHeadDim});
-      // Isolated layout: a question sees the context and itself; the context
-      // sees everything. Without segments every token sees every token.
-      const int own_segment =
-          segments && first + row < tokens ? segments[first + row] : -1;
-      float total[8];
+      const int offset = (tid & 3) * 8;
+      const std::size_t base = kt0 * 16;
       float next = best[row];
+      float total[8];
+#pragma unroll
       for (int i = 0; i < 8; ++i) {
         const std::size_t key = base + offset + i;
         const bool seen =
             key < tokens && (own_segment < 0 || segments[key] < 0 ||
                              segments[key] == own_segment);
-        total[i] =
-            seen ? (partial[0][row][offset + i] + partial[1][row][offset + i]) *
-                       scale
-                 : -INFINITY;
-        next = fmaxf(next, total[i]);
+        if (seen) {
+          const float s =
+              (partial[0][row][offset + i] + partial[1][row][offset + i] +
+               partial[2][row][offset + i] + partial[3][row][offset + i]) *
+              kScaleLog2E;
+          total[i] = s;
+          next = fmaxf(next, s);
+        } else {
+          total[i] = -INFINITY;
+        }
       }
       next = fmaxf(next, __shfl_xor(next, 1, 32));
       next = fmaxf(next, __shfl_xor(next, 2, 32));
       float added = 0.0F;
+#pragma unroll
       for (int i = 0; i < 8; ++i) {
         // The sum uses the rounded weights, as the values do.
-        const auto w = static_cast<_Float16>(expf(total[i] - next));
+        const auto w = total[i] > -INFINITY
+                           ? static_cast<_Float16>(FastExp2(total[i] - next))
+                           : _Float16{0};
         weights[row][offset + i] = w;
         added += static_cast<float>(w);
       }
       added += __shfl_xor(added, 1, 32);
       added += __shfl_xor(added, 2, 32);
-      if (tid % 4 == 0) {
-        shrink[row] = expf(best[row] - next);
-        sum[row] = (sum[row] * shrink[row]) + added;
-      }
-      __syncthreads();
-      if (tid % 4 == 0)
+      if ((tid & 3) == 0) {
+        const float old_best = best[row];
+        const float sh = (next > old_best) ? FastExp2(old_best - next) : 1.0F;
+        shrink[row] = sh;
+        sum[row] = fmaf(sum[row], sh, added);
         best[row] = next;
+      }
     }
-    Half16 w[kTile / 16];
-    for (int h = 0; h < kTile / 16; ++h)
-      w[h] = LoadHalf16(&weights[own][h * 16]);
-    for (int c = 0; c < kChunks; ++c) {
-      for (int i = 0; i < 8; ++i)
-        result[c][i] *= shrink[(group * 16) + (2 * i) + (lane / 16)];
-      for (int h = 0; h < kTile / 16; ++h)
-        result[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-            w[h],
-            LoadHalf16(
-                &v_tile[(part * kSlice) + (c * 16) + (lane % 16)][h * 16]),
-            result[c]);
+    // Barrier 2: weights/shrink are ready, and partial is free for next tile.
+    __syncthreads();
+
+    // Rescale accumulators only when the running max increased.
+    {
+      bool any_sh0 = false;
+      bool any_sh1 = false;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        any_sh0 |= (shrink[(2 * i) + hi] != 1.0F);
+        any_sh1 |= (shrink[16 + (2 * i) + hi] != 1.0F);
+      }
+      if (any_sh0) {
+        for (int i = 0; i < 8; ++i) {
+          const float sh = shrink[(2 * i) + hi];
+#pragma unroll
+          for (int c = 0; c < kDChunks; ++c)
+            result[0][c][i] *= sh;
+        }
+      }
+      if (any_sh1) {
+        for (int i = 0; i < 8; ++i) {
+          const float sh = shrink[16 + (2 * i) + hi];
+#pragma unroll
+          for (int c = 0; c < kDChunks; ++c)
+            result[1][c][i] *= sh;
+        }
+      }
+    }
+#pragma unroll 1
+    for (int h = 0; h < kSub; ++h) {
+      const v16h w0 = LoadHalf16(&weights[sl][h * 16]);
+      const v16h w1 = LoadHalf16(&weights[16 + sl][h * 16]);
+#pragma unroll
+      for (int c = 0; c < kDChunks; ++c) {
+        const v16h vf = LoadHalf16(
+            v_kv + ((((kt0 + h) * 16) + (part * 4) + c) * 256) + (sl * 16));
+        result[0][c] =
+            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(w0, vf, result[0][c]);
+        result[1][c] =
+            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(w1, vf, result[1][c]);
+      }
     }
   }
-  for (int i = 0; i < 8; ++i) {
-    const int row = (group * 16) + (2 * i) + (lane / 16);
-    if (first + row < tokens)
-      for (int c = 0; c < kChunks; ++c)
-        out[query_row(row) + (c * 16) + (lane % 16)] = result[c][i] / sum[row];
+
+#pragma unroll
+  for (int m = 0; m < 2; ++m) {
+    for (int i = 0; i < 8; ++i) {
+      const int r = (m * 16) + (2 * i) + hi;
+      if (first + r < tokens) {
+        const float inv = 1.0F / sum[r];
+        float* dst =
+            out + ((((first + r) * kHeads) + head) * kHeadDim) + (part * 64);
+#pragma unroll
+        for (int c = 0; c < kDChunks; ++c)
+          dst[(c * 16) + sl] = result[m][c][i] * inv;
+      }
+    }
   }
 }
 
@@ -456,7 +547,9 @@ struct Lora {
 struct Weight {
   gufo::core::GgmlType type{};
   void* data = nullptr;
-  Lora lora;
+  const float* scales = nullptr;  // non-null for rotated W4A4 (block kW4Block)
+  std::size_t k = 0;  // logical input width for W4A4 (before zero-padding)
+  Lora lora{};
   const float* floats() const { return static_cast<const float*>(data); }
 };
 
@@ -532,6 +625,7 @@ struct Engine::Impl {
   std::vector<Layer> layers;
   const float* output_norm = nullptr;
   const std::uint16_t* output = nullptr;
+  std::size_t vocab = 0;
   std::uint32_t* ids = nullptr;
   float *x, *y, *q, *k, *v, *gate_values, *wide, *mixed, *alpha, *beta;
   _Float16* packed = nullptr;  // keys, then values
@@ -539,6 +633,13 @@ struct Engine::Impl {
   _Float16* ffn_up = nullptr;  // already gated, so 16-bit
   // The next multiply's input, 16-bit.
   void* input = nullptr;
+
+  // The last W4A4 input, rotated and quantized; allocated only when the model
+  // carries W4A4 weights.
+  bool has_w4 = false;
+  float w4_aclip = 0.75F;
+  void* w4_q = nullptr;
+  float* w4_s = nullptr;
   // Every weight by its GGUF name, for the adapter.
   std::map<std::string, Weight*> by_name;
 
@@ -588,11 +689,62 @@ struct Engine::Impl {
       throw std::runtime_error("missing or misshapen tensor: " + name);
     return *info;
   }
+  // A copy of the tensor in GPU memory.
+  void* Upload(const gufo::core::GgufTensorInfo& info) {
+    void* data = Allocate(info.size_bytes);
+    std::string error;
+    if (!upload->CopyMapped(info.data, info.size_bytes, data, &error))
+      throw std::runtime_error(error);
+    return data;
+  }
   // What a tensor is used for decides which formats it may be stored in.
   enum class Use { kMultiply, kFloats, kTable };
+  // A weight to multiply by is `rows` outputs of elements / rows inputs.
   Weight Load(const std::string& name, std::size_t elements,
-              Use use = Use::kMultiply) {
+              Use use = Use::kMultiply, std::size_t rows = 0) {
+    if (use == Use::kMultiply) {
+      const auto* info = reader->FindTensor(name);
+      if (info && info->type == gufo::core::GgmlType::kI32) {
+        if (reader->GetMetadataUint64("pplx_decider.w4_block").value_or(0) !=
+            kW4Block)
+          throw std::runtime_error(name +
+                                   " is I32 without pplx_decider.w4_block = " +
+                                   std::to_string(kW4Block));
+        if (info->dimensions.size() != 2)
+          throw std::runtime_error(name + ": expected 2D W4A4 weight tensor");
+        const std::size_t k_pad = info->dimensions[0] * 8;
+        const std::size_t m = info->dimensions[1];
+        if (m == 0 || m != rows || m % 128 != 0)
+          throw std::runtime_error(name + ": misshapen W4A4 weight tensor");
+        const std::size_t logical_k = elements / m;
+        if (k_pad != W4PaddedK(logical_k))
+          throw std::runtime_error(name + ": misshapen W4A4 weight tensor");
+        if (!name.ends_with(".weight"))
+          throw std::runtime_error(name + ": W4A4 tensor must end in .weight");
+        const std::string scale_name =
+            name.substr(0, name.size() - 7) + ".scale";
+        const auto& sinfo = Find(scale_name, m * (k_pad / kW4Block));
+        if (sinfo.type != gufo::core::GgmlType::kF32)
+          throw std::runtime_error("not float32: " + scale_name);
+        if (sinfo.dimensions.size() != 2 ||
+            sinfo.dimensions[0] != k_pad / kW4Block || sinfo.dimensions[1] != m)
+          throw std::runtime_error(scale_name +
+                                   ": misshapen W4A4 scale tensor");
+        has_w4 = true;
+        void* const data = Upload(*info);
+        return Weight{info->type,
+                      data,
+                      static_cast<const float*>(Upload(sinfo)),
+                      logical_k,
+                      {}};
+      }
+    }
     const auto& info = Find(name, elements);
+    // The kernels and the adapter read [rows][inputs]; a swapped shape with
+    // the same element count would read past the adapter's B.
+    if (use == Use::kMultiply &&
+        (info.dimensions.size() != 2 || info.dimensions[1] != rows))
+      throw std::runtime_error("misshapen tensor: " + name);
     if (use == Use::kFloats && info.type != gufo::core::GgmlType::kF32)
       throw std::runtime_error("not float32: " + name);
     // Checked here so an unsupported file fails at load, not mid-question.
@@ -600,80 +752,101 @@ struct Engine::Impl {
       throw std::runtime_error(
           name + " is stored as " +
           std::string(gufo::core::ToString(info.type)) +
-          "; this extension reads Q4_K, Q5_K, Q6_K, Q8_0 and BF16 weights");
-    Weight w{info.type, Allocate(info.size_bytes)};
-    std::string error;
-    if (!upload->CopyMapped(info.data, info.size_bytes, w.data, &error))
-      throw std::runtime_error(error);
-    return w;
+          "; this extension reads Q8_0, BF16 and rotated block-" +
+          std::to_string(kW4Block) + " W4A4 weights");
+    return Weight{info.type, Upload(info), nullptr, 0, {}};
   }
 
   void LoadLayer(std::size_t i) {
     Layer& l = layers[i];
     const std::string at = "blk." + std::to_string(i) + ".";
-    LoadWeights(l, i, at);
-    const std::pair<const char*, Weight*> named[] = {
-        {"ffn_gate", &l.ffn_gate},  {"ffn_up", &l.ffn_up},
-        {"ffn_down", &l.ffn_down},  {"attn_q", &l.q},
-        {"attn_k", &l.k},           {"attn_v", &l.v},
-        {"attn_output", &l.output}, {"attn_qkv", &l.qkv},
-        {"attn_gate", &l.gate},     {"ssm_alpha", &l.alpha},
-        {"ssm_beta", &l.beta},      {"ssm_out", &l.out}};
-    for (const auto& [name, w] : named)
-      if (w->data)
-        by_name[at + name + ".weight"] = w;
-  }
-  void LoadWeights(Layer& l, std::size_t i, const std::string& at) {
+    // A weight the adapter may change: loaded and listed by name.
+    const auto multiply = [&](Weight& w, const char* name, std::size_t inputs,
+                              std::size_t rows) {
+      const std::string full = at + name + ".weight";
+      w = Load(full, inputs * rows, Use::kMultiply, rows);
+      by_name[full] = &w;
+    };
     l.attn_norm = Load(at + "attn_norm.weight", s.hidden, Use::kFloats);
     l.ffn_norm =
         Load(at + "post_attention_norm.weight", s.hidden, Use::kFloats);
-    l.ffn_gate = Load(at + "ffn_gate.weight", s.hidden * s.ffn);
-    l.ffn_up = Load(at + "ffn_up.weight", s.hidden * s.ffn);
-    l.ffn_down = Load(at + "ffn_down.weight", s.hidden * s.ffn);
+    multiply(l.ffn_gate, "ffn_gate", s.hidden, s.ffn);
+    multiply(l.ffn_up, "ffn_up", s.hidden, s.ffn);
+    multiply(l.ffn_down, "ffn_down", s.ffn, s.hidden);
     if (i % 4 == 3) {
       constexpr std::size_t kKv = kKvHeads * kHeadDim;
-      l.q = Load(at + "attn_q.weight", s.hidden * 2 * s.attention);
-      l.k = Load(at + "attn_k.weight", s.hidden * kKv);
-      l.v = Load(at + "attn_v.weight", s.hidden * kKv);
-      l.output = Load(at + "attn_output.weight", s.attention * s.hidden);
+      multiply(l.q, "attn_q", s.hidden, 2 * s.attention);
+      multiply(l.k, "attn_k", s.hidden, kKv);
+      multiply(l.v, "attn_v", s.hidden, kKv);
+      multiply(l.output, "attn_output", s.attention, s.hidden);
       l.q_norm = Load(at + "attn_q_norm.weight", kHeadDim, Use::kFloats);
       l.k_norm = Load(at + "attn_k_norm.weight", kHeadDim, Use::kFloats);
       return;
     }
-    l.qkv = Load(at + "attn_qkv.weight", s.hidden * s.qkv);
-    l.gate = Load(at + "attn_gate.weight", s.hidden * s.inner);
-    l.alpha = Load(at + "ssm_alpha.weight", s.hidden * s.value_heads);
-    l.beta = Load(at + "ssm_beta.weight", s.hidden * s.value_heads);
+    multiply(l.qkv, "attn_qkv", s.hidden, s.qkv);
+    multiply(l.gate, "attn_gate", s.hidden, s.inner);
+    multiply(l.alpha, "ssm_alpha", s.hidden, s.value_heads);
+    multiply(l.beta, "ssm_beta", s.hidden, s.value_heads);
     l.a = Load(at + "ssm_a", s.value_heads, Use::kFloats);
     l.dt = Load(at + "ssm_dt.bias", s.value_heads, Use::kFloats);
     l.conv = Load(at + "ssm_conv1d.weight", s.qkv * kConv, Use::kFloats);
     l.norm = Load(at + "ssm_norm.weight", kDim, Use::kFloats);
-    l.out = Load(at + "ssm_out.weight", s.inner * s.hidden);
+    multiply(l.out, "ssm_out", s.inner, s.hidden);
+  }
+
+  // Fills w4_q/w4_s from `in`, for the multiplies that follow.
+  void PrepareW4(const void* in, std::size_t n, std::size_t from) {
+    W4RotateQuantize(in, w4_q, w4_s, n, from, w4_aclip);
+  }
+
+  // Weights that one HalfMultiplyGroup can multiply by `input`: 16-bit, one
+  // type, and no adapter to add (not a locate pass).
+  bool Groupable(std::initializer_list<const Weight*> ws) const {
+    if (adapted)
+      return false;
+    for (const Weight* w : ws)
+      if (w->scales || w->type != (*ws.begin())->type)
+        return false;
+    return true;
   }
 
   // out = w times input, which is 16-bit. In a locate pass, plus the
   // adapter's change.
   void MultiplyHalf(const Weight& w, float* out, std::size_t n, std::size_t to,
-                    std::size_t from) {
-    Multiply(w, input, out, n, to, from);
+                    std::size_t from, bool prepared = false) {
+    Multiply(w, input, out, n, to, from, nullptr, prepared);
   }
   // out = w times in; in a locate pass, plus B (A in): the LoRA change,
   // unmerged, at rank kRank. A in is rounded to 16 bits before B, and B is
   // summed in the same multiply as w.
-  // With `gate`, out is FP16 silu(gate) * (w times input), the adapter
-  // added before gating.
+  // With `gate`, out is FP16 silu(gate) * (w times in), the adapter added
+  // before gating. `prepared` means PrepareW4 already ran on this `in`, so two
+  // W4A4 weights reading the same input rotate it once.
   void Multiply(const Weight& w, const void* in, void* out, std::size_t n,
-                std::size_t to, std::size_t from,
-                const float* gate = nullptr) {
-    if (!adapted || !w.lora.a) {
-      HalfMultiply(w.type, w.data, in, out, n, to, from, gate);
+                std::size_t to, std::size_t from, const float* gate = nullptr,
+                bool prepared = false) {
+    if (w.scales && w.k != from)
+      throw std::logic_error("W4A4 weight input width mismatch");
+    const void* lora_b = nullptr;
+    const void* lora_x = nullptr;
+    std::size_t lora_k = 0;
+    if (adapted && w.lora.a) {
+      HalfMultiply(gufo::core::GgmlType::kBF16, w.lora.a, in, lora_mid, n,
+                   kRank, from);
+      HalfRound(lora_mid, lora_half, n * kRank);
+      lora_b = w.lora.b;
+      lora_x = lora_half;
+      lora_k = kRank;
+    }
+    if (w.scales) {
+      if (!prepared)
+        PrepareW4(in, n, from);
+      W4Multiply(w.data, w.scales, w4_q, w4_s, out, n, to, W4PaddedK(from),
+                 gate, lora_b, lora_x, lora_k);
       return;
     }
-    constexpr auto kBf16 = gufo::core::GgmlType::kBF16;
-    HalfMultiply(kBf16, w.lora.a, in, lora_mid, n, kRank, from);
-    HalfRound(lora_mid, lora_half, n * kRank);
-    HalfMultiply(w.type, w.data, in, out, n, to, from, gate, w.lora.b,
-                 lora_half, kRank);
+    HalfMultiply(w.type, w.data, in, out, n, to, from, gate, lora_b, lora_x,
+                 lora_k);
   }
 
   // Every token looks at every token, before and after it.
@@ -682,9 +855,16 @@ struct Engine::Impl {
     constexpr std::size_t kHidden = S::kHidden, kHeads = S::kHeads,
                           kAttention = AttentionOf<S>;
     constexpr std::size_t kKv = kKvHeads * kHeadDim;
-    MultiplyHalf(l.q, wide, n, 2 * kAttention, kHidden);
-    MultiplyHalf(l.k, k, n, kKv, kHidden);
-    MultiplyHalf(l.v, v, n, kKv, kHidden);
+    if (Groupable({&l.q, &l.k, &l.v})) {
+      const HalfPart parts[] = {{l.q.data, wide, 2 * kAttention},
+                                {l.k.data, k, kKv},
+                                {l.v.data, v, kKv}};
+      HalfMultiplyGroup(l.q.type, parts, 3, input, n, kHidden);
+    } else {
+      MultiplyHalf(l.q, wide, n, 2 * kAttention, kHidden);
+      MultiplyHalf(l.k, k, n, kKv, kHidden);
+      MultiplyHalf(l.v, v, n, kKv, kHidden);
+    }
     gufo::hip::LaunchBatchedUnpackQG(wide, q, gate_values, n, kHeads, kHeadDim);
     HeadNorm<<<n * kHeads, kHeadDim>>>(q, l.q_norm.floats());
     HeadNorm<<<n * kKvHeads, kHeadDim>>>(k, l.k_norm.floats());
@@ -693,9 +873,10 @@ struct Engine::Impl {
                                  isolated ? rope : images.rope());
     const std::size_t padded = (n + 31) / 32 * 32;
     _Float16* values = packed + (padded * kKv);
-    PackKeysValues<<<Blocks(padded * kKv, 256), 256>>>(k, v, packed, values, n,
-                                                       padded);
-    AttentionKernel<S><<<dim3(Blocks(n, 64), kHeads), 256>>>(
+    PackKeysValues<<<dim3(static_cast<unsigned>(padded / 16),
+                          static_cast<unsigned>(kKvHeads)),
+                     256>>>(k, v, packed, values, n, padded);
+    AttentionKernel<S><<<dim3(Blocks(n, 32), kHeads), 128>>>(
         q, packed, values, mixed, n, padded, isolated ? segments : nullptr);
     HalfGate(mixed, gate_values, input, n * kAttention);
     MultiplyHalf(l.output, y, n, kHidden, kAttention);
@@ -706,10 +887,19 @@ struct Engine::Impl {
   void Recurrent(const Layer& l, std::size_t n) {
     constexpr std::size_t kHidden = S::kHidden, kValueHeads = S::kValueHeads,
                           kInner = InnerOf<S>, kQkv = QkvOf<S>;
-    MultiplyHalf(l.qkv, wide, n, kQkv, kHidden);
-    MultiplyHalf(l.gate, gate_values, n, kInner, kHidden);
-    MultiplyHalf(l.alpha, alpha, n, kValueHeads, kHidden);
-    MultiplyHalf(l.beta, beta, n, kValueHeads, kHidden);
+    const bool shared = l.qkv.scales && l.gate.scales;
+    if (shared)
+      PrepareW4(input, n, kHidden);
+    MultiplyHalf(l.qkv, wide, n, kQkv, kHidden, shared);
+    MultiplyHalf(l.gate, gate_values, n, kInner, kHidden, shared);
+    if (Groupable({&l.alpha, &l.beta})) {
+      const HalfPart parts[] = {{l.alpha.data, alpha, kValueHeads},
+                                {l.beta.data, beta, kValueHeads}};
+      HalfMultiplyGroup(l.alpha.type, parts, 2, input, n, kHidden);
+    } else {
+      MultiplyHalf(l.alpha, alpha, n, kValueHeads, kHidden);
+      MultiplyHalf(l.beta, beta, n, kValueHeads, kHidden);
+    }
     Convolve<S><<<Blocks(n * kQkv, 256), 256>>>(
         wide, l.conv.floats(), mixed, n, isolated ? starts : nullptr, context);
     UnitVectors<S><<<n * 2 * kKeyHeads, kDim>>>(mixed);
@@ -736,8 +926,16 @@ struct Engine::Impl {
   template<class S>
   void Feedforward(const Layer& l, std::size_t n) {
     constexpr std::size_t kHidden = S::kHidden, kFfn = S::kFfn;
-    Multiply(l.ffn_gate, input, ffn_gate, n, kFfn, kHidden);
-    Multiply(l.ffn_up, input, ffn_up, n, kFfn, kHidden, ffn_gate);
+    const bool shared = l.ffn_gate.scales && l.ffn_up.scales;
+    if (shared)
+      PrepareW4(input, n, kHidden);
+    if (Groupable({&l.ffn_gate, &l.ffn_up})) {
+      HalfMultiplyPair(l.ffn_gate.type, l.ffn_gate.data, l.ffn_up.data, input,
+                       ffn_up, n, kFfn, kHidden);
+    } else {
+      Multiply(l.ffn_gate, input, ffn_gate, n, kFfn, kHidden, nullptr, shared);
+      Multiply(l.ffn_up, input, ffn_up, n, kFfn, kHidden, ffn_gate, shared);
+    }
     Multiply(l.ffn_down, ffn_up, y, n, kHidden, kFfn);
   }
 
@@ -807,6 +1005,9 @@ struct Engine::Impl {
     const std::size_t n = prompt.size();
     if (n == 0 || n > capacity)
       throw std::invalid_argument("the prompt does not fit");
+    if (std::ranges::any_of(
+            prompt, [&](std::uint32_t id) { return std::size_t{id} >= vocab; }))
+      throw std::out_of_range("token ID exceeds the model's vocabulary");
     if (adapter && !lora_mid)
       throw std::logic_error("no locate adapter is loaded");
     Isolate(ends, n);
@@ -873,8 +1074,8 @@ struct Engine::Impl {
         x, y, ids, final_norm, project ? head : nullptr, ffn_gate,
         static_cast<unsigned>(s.hidden), static_cast<unsigned>(width));
     HIP_CHECK(hipGetLastError());
-    HIP_CHECK(hipMemcpy(out.data(), ffn_gate, out.size() * 4,
-                        hipMemcpyDeviceToHost));
+    HIP_CHECK(
+        hipMemcpy(out.data(), ffn_gate, out.size() * 4, hipMemcpyDeviceToHost));
     return out;
   }
 
@@ -885,6 +1086,8 @@ struct Engine::Impl {
     const auto row = Normed(r);
     std::vector<float> out;
     for (const std::uint32_t token : wanted) {
+      if (std::size_t{token} >= vocab)
+        throw std::out_of_range("token ID exceeds the model's vocabulary");
       const std::uint16_t* w = output + (std::size_t{token} * hidden);
       float score = 0.0F;
       for (std::size_t i = 0; i < hidden; ++i)
@@ -927,11 +1130,12 @@ Engine::Engine(std::shared_ptr<const gufo::core::GgufReader> reader,
     throw std::runtime_error(error);
   const auto* found = m.reader->FindTensor("output.weight");
   if (!found || found->type != gufo::core::GgmlType::kBF16 ||
-      found->ElementCount() % m.s.hidden != 0)
+      found->ElementCount() == 0 || found->ElementCount() % m.s.hidden != 0)
     throw std::runtime_error("output.weight must be a BF16 table, " +
                              std::to_string(m.s.hidden) + " wide");
   const auto& output = *found;
   m.output = static_cast<const std::uint16_t*>(output.data);
+  m.vocab = output.ElementCount() / m.s.hidden;
   const auto& output_norm = m.Find("output_norm.weight", m.s.hidden);
   if (output_norm.type != gufo::core::GgmlType::kF32)
     throw std::runtime_error("not float32: output_norm.weight");
@@ -957,7 +1161,8 @@ Engine::Engine(std::shared_ptr<const gufo::core::GgufReader> reader,
       return at;
     };
     const std::size_t q = place(mixer, c * m.s.attention * 4),
-                      k = place(mixer, c * kv * 4), v = place(mixer, c * kv * 4),
+                      k = place(mixer, c * kv * 4),
+                      v = place(mixer, c * kv * 4),
                       gate_values = place(mixer, c * m.s.attention * 4),
                       wide = place(mixer, c * 2 * m.s.attention * 4),
                       mixed = place(mixer, c * m.s.qkv * 4),
@@ -982,6 +1187,18 @@ Engine::Engine(std::shared_ptr<const gufo::core::GgufReader> reader,
   // Widest input: the attention gate's output or the recurrent output's.
   m.input = m.Allocate(m.capacity * std::max(m.s.attention, m.s.inner) *
                        sizeof(_Float16));
+  if (m.has_w4) {
+    m.w4_aclip =
+        m.reader->GetMetadataFloat32("pplx_decider.w4_aclip").value_or(0.75F);
+    if (!(m.w4_aclip > 0.0F && m.w4_aclip <= 1.0F))
+      throw std::runtime_error("pplx_decider.w4_aclip must be in (0, 1]");
+    // Size W4A4 activation scratch for the widest padded input width.
+    const std::size_t max_k_pad =
+        W4PaddedK(std::max({m.s.hidden, m.s.ffn, m.s.inner, m.s.attention}));
+    m.w4_q = m.Allocate(m.capacity * (max_k_pad / 2));
+    m.w4_s = static_cast<float*>(
+        m.Allocate(m.capacity * (max_k_pad / kW4Block) * sizeof(float)));
+  }
   m.segments = static_cast<int*>(m.Allocate(m.capacity * sizeof(int)));
   m.starts = static_cast<int*>(m.Allocate(m.capacity * sizeof(int)));
   m.spans = static_cast<int*>(m.Allocate((m.capacity + 1) * 2 * sizeof(int)));
@@ -1025,6 +1242,9 @@ std::size_t Engine::Layers() const {
 std::size_t Engine::ValuesPerKey() const {
   return impl_->s.value_heads / kKeyHeads;
 }
+std::size_t Engine::Vocab() const {
+  return impl_->vocab;
+}
 
 LocateRows Engine::Locate(std::span<const std::uint32_t> prompt,
                           std::span<const std::uint32_t> ends,
@@ -1065,8 +1285,11 @@ void Engine::AddLora(const std::string& tensor, std::span<const float> a,
     throw std::runtime_error("the adapter changes an unknown weight: " +
                              tensor);
   const auto* info = m.reader->FindTensor(tensor);
-  const std::size_t in = info->dimensions.at(0);
-  const std::size_t out = info->dimensions.at(1);
+  if (!info || info->dimensions.size() != 2)
+    throw std::runtime_error("unexpected tensor shape for " + tensor);
+  const std::size_t in =
+      found->second->scales ? found->second->k : info->dimensions[0];
+  const std::size_t out = info->dimensions[1];
   if (rank != kRank || a.size() != kRank * in || b.size() != out * kRank)
     throw std::runtime_error("the adapter's shape does not match " + tensor);
   Lora& lora = found->second->lora;
@@ -1093,9 +1316,7 @@ void Engine::SetLocateEmbedding(std::uint32_t token,
                                 std::span<const float> row) {
   Impl& m = *impl_;
   const std::size_t hidden = m.s.hidden;
-  if (row.size() != hidden ||
-      std::size_t{token} >=
-          m.reader->FindTensor("token_embd.weight")->ElementCount() / hidden)
+  if (row.size() != hidden || std::size_t{token} >= m.vocab)
     throw std::runtime_error("the locate marker does not fit the model");
   m.marker = token;
   if (!m.marker_row)

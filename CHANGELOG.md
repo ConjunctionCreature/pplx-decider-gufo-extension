@@ -4,6 +4,47 @@ All notable changes to this extension. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- int4 model files, `pplx-decider-v1.3-int4` and `pplx-decider-flash-v1.3-int4`,
+  installed with `gufo model install` and used with the same vision file and
+  `locate-span` folder. They make the 27B 1.2 to 1.5 times as fast and Flash
+  1.03 to 1.13 times, use less GPU memory, and change more answers (README
+  "Test results").
+- Benchmarks from gufo's decision benchmark for each of the four models, in
+  `docs/<model>/`, shown in gufo's extension catalogue, with gufo's six
+  standard examples.
+- Tested on gufo 0.45.0.
+
+### Fixed
+
+- `locate` input escaping (`<|locate|>`) now runs in linear time instead of
+  quadratic time on repeated tokens.
+- Image decoding stops early when the images and state already exceed
+  `--context`.
+- A picture request that fails partway no longer leaves the next picture
+  request reading freed GPU memory.
+- Model loading and scoring now check token IDs against the model's
+  `output.weight` / `token_embd.weight` vocabulary size.
+
+### Changed
+
+- Faster on the Q8_0-bf16out files too, most on long texts: about 27,500
+  tokens take 57 s on the 27B (59 s in 0.1.2) and 11.5 s on Flash (12.6 s).
+- Loading refuses a model file or locate adapter whose weights have the wrong
+  shape, instead of failing later or reading out of bounds.
+- Non-locate requests are capped at 128 questions (matching `locate`), and
+  requests are capped at 16 images.
+
+### Removed
+
+- Q4_K, Q5_K and Q6_K model files no longer load. Only Q8_0, BF16 and the
+  int4 files are supported.
+
 ## [0.1.2] - 2026-12-09
 
 ### Fixed

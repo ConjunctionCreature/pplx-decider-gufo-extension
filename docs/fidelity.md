@@ -95,10 +95,12 @@ Shown from `tests/fixtures/cases/images.jsonl`.
 | GIF, BMP and TIFF pictures | reads them | gufo refuses them before the extension sees them: `image data URL type "image/gif" is not supported; use PNG, JPEG or WebP` |
 | Phone photos stored on their side | reads them on their side | turns them upright first |
 | Picture as a file path or a Python image | accepted | refused, and so is a web address: only base64 data URLs (`data:image/jpeg;base64,...`) |
-| Numbers | the reference | mostly within 0.02 of it; locate span scores up to 0.09 away. Only the Q8_0-bf16out files are tested |
+| Numbers | the reference | mostly within 0.02 of it; locate span scores up to 0.09 away. The int4 files drift further ([Test results](../README.md#test-results)) |
 | Requests that crash Perplexity's code | a Python error | refused with a reason |
 | Locate without its adapter | loads it on first use | refused: start gufo with `--decider-locate DIR` |
 | Length limit | can be raised past 32,768 | `--context` stops at 32,768 |
+| Questions per request | 128 for `locate`, no limit for other types | at most 128 for every request |
+| Images per request | no fixed limit | at most 16, and decoding stops early once `--context` cannot fit |
 | Temperature, raw scores (`logits`), the packed "fast path" (`fast.py`, CUDA only) | supported | not supported |
 
 ## Perplexity's code and Jev

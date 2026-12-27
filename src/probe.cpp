@@ -14,11 +14,10 @@ bool Probe(std::string_view model_root) {
       gufo::core::GgufReader::OpenFile(std::string(model_root), &error);
   if (!reader)
     return false;
-  // 5120 is pplx-decider-v1.3 (27B), 2560 pplx-decider-flash-v1.3.
   const auto width =
       reader->GetMetadataUint64("qwen35.embedding_length").value_or(0);
   return reader->GetMetadataString("general.architecture") == "qwen35" &&
-         (width == 5120 || width == 2560) &&
+         (width == kWidth27B || width == kWidthFlash) &&
          reader->GetMetadataString("qwen35.decision.type") == "pplx-decider" &&
          reader->GetMetadataString("pplx_decider.protocol") ==
              "joint-chunked-readout-v1" &&

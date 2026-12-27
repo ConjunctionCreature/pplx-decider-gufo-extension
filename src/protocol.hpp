@@ -16,6 +16,8 @@ namespace gufo::models::pplx_decider {
 inline constexpr std::string_view kMarker = "<|fim_suffix|>";
 inline constexpr std::string_view kSeparator = "<|fim_middle|>";
 inline constexpr std::size_t kMaxOptions = 255;
+inline constexpr std::size_t kMaxQuestions = 128;
+inline constexpr std::size_t kMaxImages = 16;
 
 struct Question {
   std::string name;
@@ -31,10 +33,12 @@ struct Question {
 // Answer code of option `index`, from the checkpoint's list.
 std::string Code(std::size_t index);
 
-// Replaces the control words the reference neutralizes with full-width
-// brackets. Other control words (such as <|im_start|>) pass through, as in the
-// reference.
-std::string Neutralize(const std::string& text);
+// Replaces the control words the reference neutralizes (plus any `extra` words)
+// with full-width brackets in one linear pass. Each word in `extra` must start
+// with "<|" and hold no other "<". Other control words (such as <|im_start|>
+// and <|locate|>) pass through, as in the reference.
+std::string Neutralize(std::string_view text,
+                       std::span<const std::string_view> extra = {});
 
 // A question name quoted as Python's repr() quotes it, so refusal reasons read
 // exactly as the reference's do.

@@ -19,6 +19,7 @@
 #include "image.hpp"
 #include "locate.hpp"
 #include "locate_adapter.hpp"
+#include "probe.hpp"
 #include "protocol.hpp"
 
 namespace gufo::models::pplx_decider {
@@ -28,7 +29,8 @@ using gufo::json::Value;
 using gufo::tokenization::TokenId;
 namespace vision = gufo::models::qwen::vision;
 
-// The noncausal prompt must fit in one GPU batch.
+// The noncausal prompt must fit in one GPU batch; mirrored in tests/run.py
+// and tests/bench.py.
 constexpr std::size_t kMaxTokens = 32768;
 
 // The context, then the chunks in range; ends holds the context's end, then
@@ -60,10 +62,17 @@ public:
         isolated_(isolated),
         temperatures_(std::move(temperatures)),
         locate_(std::move(locate)) {
+    const std::size_t vocab = engine_->Vocab();
+    const auto check = [&](TokenId id, std::string_view text) {
+      if (std::size_t{id} >= vocab)
+        throw std::runtime_error("token exceeds the model's vocabulary: " +
+                                 std::string(text));
+      return id;
+    };
     for (std::size_t i = 0; i < kMaxOptions; ++i)
-      codes_.push_back(Single(Code(i)));
-    separator_ = Single(kSeparator);
-    marker_ = Single(kMarker);
+      codes_.push_back(check(Single(Code(i)), Code(i)));
+    separator_ = check(Single(kSeparator), kSeparator);
+    marker_ = check(Single(kMarker), kMarker);
   }
 
   Value Decide(const Value& request) override {
@@ -75,49 +84,44 @@ public:
     if (questions && questions->is_object())
       for (const auto& [name, question] : questions->members())
         located += IsLocate(question) ? 1 : 0;
-    if (located == 0)
-      return DecideOptions(request);
+    if (located == 0) {
+      const Decided decided = DecideOptions(request);
+      return Finish(decided.answers, decided.tokens, decided.sequences);
+    }
     if (!locate_)
       throw std::invalid_argument("locate questions need --decider-locate");
     // Every check before any run.
     const LocatePlan plan = PlanLocate(request);
-    Value answers = Value::object();
-    Value usage = Value::object();
-    if (located < questions->size()) {
-      const Value decided = DecideOptions(WithoutLocate(request));
-      answers = *decided.find("answers");
-      usage = *decided.find("usage");
-    }
+    Decided decided{Value::object(), 0, 0};
+    if (located < questions->size())
+      decided = DecideOptions(WithoutLocate(request));
     const auto spans = Locate(plan);
     // Answers in the request's order.
     Value ordered = Value::object();
     std::size_t next = 0;
     for (const auto& [name, question] : questions->members())
-      ordered[name] = IsLocate(question) ? spans[next++] : *answers.find(name);
-    std::size_t tokens = 0;
+      ordered[name] =
+          IsLocate(question) ? spans[next++] : *decided.answers.find(name);
+    std::size_t tokens = decided.tokens;
     for (const Range& range : plan.sequences)
       tokens += plan.Tokens(range);
-    const auto add = [&](const char* key, std::size_t value) {
-      const Value* before = usage.find(key);
-      usage[key] =
-          static_cast<double>(value) + (before ? before->as_double() : 0.0);
-    };
-    add("input_tokens", tokens);
-    add("output_tokens", 0);
-    add("sequences", plan.sequences.size());
-    Value out = Value::object();
-    out["answers"] = ordered;
-    out["usage"] = usage;
-    return out;
+    return Finish(ordered, tokens, decided.sequences + plan.sequences.size());
   }
 
   bool Multimodal() const override { return encoder_ != nullptr; }
   std::string ModelId() const override {
-    return engine_->Width() == 5120 ? "pplx-decider-v1.3"
-                                    : "pplx-decider-flash-v1.3";
+    return engine_->Width() == kWidth27B ? "pplx-decider-v1.3"
+                                         : "pplx-decider-flash-v1.3";
   }
 
 private:
+  // Answers to the questions that are not locate ones, and what they cost.
+  struct Decided {
+    Value answers;
+    std::size_t tokens;
+    std::size_t sequences;
+  };
+
   struct LocatePlan {
     LocateRequest request;
     std::vector<TokenId> context;
@@ -197,7 +201,7 @@ private:
     return out;
   }
 
-  Value DecideOptions(const Value& request) {
+  Decided DecideOptions(const Value& request) {
     // Questions first: a bad one fails before any picture is decoded.
     const auto questions = ParseQuestions(request);
     auto [context, images] = EncodeContext(request);
@@ -245,7 +249,7 @@ private:
               temperatures_.at(questions[i].type));
         }
       }
-      return Finish(answers, total, sequences.size());
+      return {answers, total, sequences.size()};
     }
     // Each prompt is the shared context plus one question: append the
     // question, then cut back to the context, so the context is never copied.
@@ -259,7 +263,7 @@ private:
       answers[questions[i].name] =
           Answer(questions[i], logits, temperatures_.at(questions[i].type));
     }
-    return Finish(answers, total, questions.size());
+    return {answers, total, questions.size()};
   }
 
   static Value Finish(const Value& answers, std::size_t tokens,
@@ -290,11 +294,23 @@ private:
       return {std::move(tokens), nullptr};
     if (!encoder_)
       throw std::invalid_argument("images need the model's mmproj file");
+    constexpr auto kCell = vision::kPatchSize * vision::kMergeSize;
+    // Resize() enforces at least 65,536 pixels (64 cells of 32x32) per image.
+    constexpr std::size_t kMinImageTokens = 64;
+    const auto images_too_long = [&]() {
+      return "Images and state exceed the " + std::to_string(max_tokens_) +
+             "-token limit; send fewer images, lower the image resolution or "
+             "raise --context";
+    };
+    if (urls.size() > max_tokens_ / kMinImageTokens ||
+        tokens.size() + urls.size() * (kMinImageTokens - 1) >= max_tokens_)
+      throw std::invalid_argument(images_too_long());
     auto prompt = std::make_shared<vision::Prompt>();
     std::vector<TokenId> out;
     gufo::core::ImageReadBudget budget;
     std::size_t next = 0;
-    for (const TokenId token : tokens) {
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      const TokenId token = tokens[i];
       if (token != static_cast<TokenId>(vision::kImageToken)) {
         out.push_back(token);
         continue;
@@ -302,13 +318,17 @@ private:
       const auto bytes = gufo::core::ReadImageUrl(urls.at(next++), budget);
       auto pixels = std::make_shared<const gufo::core::Image>(
           Resize(gufo::core::DecodeImage(bytes)));
-      constexpr auto kCell = vision::kPatchSize * vision::kMergeSize;
       const vision::ImageGrid grid{static_cast<std::uint32_t>(out.size()),
                                    pixels->height / kCell,
                                    pixels->width / kCell};
       out.insert(out.end(), std::size_t{grid.height} * grid.width, token);
       prompt->rope.images.push_back(grid);
       prompt->images.push_back({std::move(pixels), grid, {}});
+      const std::size_t remaining = urls.size() - next;
+      const std::size_t tail = tokens.size() - 1 - i;
+      if (remaining > 0 &&
+          out.size() + tail + remaining * (kMinImageTokens - 1) >= max_tokens_)
+        throw std::invalid_argument(images_too_long());
     }
     if (next != urls.size())
       throw std::logic_error("an image placeholder was lost");
@@ -366,7 +386,7 @@ std::unique_ptr<gufo::ext::DecisionRunner> CreateRunner(
     const auto hidden = static_cast<std::uint32_t>(
         reader->GetMetadataUint64("qwen35.embedding_length").value_or(0));
     std::shared_ptr<const vision_copy::PictureEncoder> encoder;
-    if (hidden != 5120) {
+    if (hidden != kWidth27B) {
       if (auto copy = vision_copy::Encoder::Open(
               std::string(options.model_root), options.projector_path, hidden))
         encoder =

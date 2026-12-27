@@ -45,6 +45,9 @@ private:
   DeviceRope* descriptor_{nullptr};
   std::int32_t* positions_{nullptr};
   std::size_t capacity_{0};
+  // Set while RestoreLayout writes; a throw leaves it set, so the next call
+  // redoes the work instead of trusting layout_ and a freed descriptor.
+  bool stale_{false};
 };
 
 }  // namespace gufo::models::pplx_decider::vision_copy

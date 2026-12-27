@@ -14,19 +14,10 @@ namespace {
 
 using gufo::json::Value;
 
-constexpr std::size_t kMaxQuestions = 128;
-constexpr std::size_t kMaxSpan = 128;
-constexpr std::size_t kProposals = 128;
-constexpr double kCutoff = 0.5;
-constexpr std::size_t kKeyHeads = 16;
-
-std::string NeutralizeLocate(std::string text) {
-  constexpr std::string_view kWord = "<|locate|>";
-  constexpr std::string_view kPlain = "\xef\xbc\x9c|locate|\xef\xbc\x9e";
-  for (std::size_t at = 0; (at = text.find(kWord, at)) != std::string::npos;
-       at += kPlain.size())
-    text.replace(at, kWord.size(), kPlain);
-  return Neutralize(std::move(text));
+// One linear pass sharing Neutralize's escape loop with <|locate|> added.
+std::string NeutralizeLocate(std::string_view text) {
+  static constexpr std::array<std::string_view, 1> kExtra = {"<|locate|>"};
+  return Neutralize(text, kExtra);
 }
 
 bool Continues(char byte) {
@@ -75,7 +66,7 @@ std::size_t OldHead(std::size_t head, std::size_t per_key) {
 std::vector<std::size_t> Best(std::span<const float> scores) {
   std::vector<std::size_t> order(scores.size());
   std::iota(order.begin(), order.end(), std::size_t{0});
-  const std::size_t count = std::min(kProposals, order.size());
+  const std::size_t count = std::min(SpanHead::kProposals, order.size());
   std::partial_sort(
       order.begin(), order.begin() + static_cast<std::ptrdiff_t>(count),
       order.end(),
@@ -112,7 +103,8 @@ LocateRequest ParseLocate(const Value& request) {
   if (!ImageUrls(request).empty() || !state || !state->is_string() ||
       request.find("questions")->size() > kMaxQuestions)
     throw std::invalid_argument(
-        "Locate requires text state, no images, and at most 128 questions");
+        "Locate requires text state, no images, and at most " +
+        std::to_string(kMaxQuestions) + " questions");
   LocateRequest out;
   out.state = state->str();
   if (out.state.empty())
@@ -374,14 +366,14 @@ std::vector<std::vector<TokenSpan>> SpanHead::Predict(
       for (std::size_t i = 0; i < kWidth; ++i)
         left[i] = ts(first)[i] * qp[i];
       for (const std::size_t last : ends) {
-        if (last < first || last - first >= kMaxSpan)
+        if (last < first || last - first >= SpanHead::kMaxSpan)
           continue;
         const auto width = static_cast<unsigned>(last - first + 1);
         const float score = Dot(left.data(), te(last)) / scale + start[first] +
                             end[last] + width_bias_[std::bit_width(width) - 1];
         const double probability =
             1.0 / (1.0 + std::exp(-static_cast<double>(score - threshold)));
-        if (probability >= kCutoff)
+        if (probability >= SpanHead::kCutoff)
           found.push_back({first, last, probability});
       }
     }

@@ -14,7 +14,7 @@ Perplexity explains what the models do and how they were trained in
 [Perplexity Decider](https://www.perplexity.ai/hub/blog/perplexity-decider).
 
 - **Maintainer:** TMcManus (Conjunction Creature)
-- **gufo version:** 0.40.0 or newer, extension API 0.3.67
+- **gufo version:** 0.40.0 or newer (extension API 0.3.67); tested on 0.45.0
 - **Tested on:** Linux only, on an AMD Strix Halo iGPU (gfx1151)
 
 ## How it compares
@@ -68,9 +68,10 @@ The install also fetches the vision file and the `locate-span` folder, and
 prints where it put them. gufo doesn't pass them on by itself, so the serve
 command names them: they turn on pictures and `locate` questions. If you set
 `GUFO_MODELS_DIR` or `XDG_DATA_HOME`, use the paths the install printed.
-`--decider-mode isolated` reads the
-text once for all the questions in a request, so many questions cost about
-as much as one. Perplexity's default is `separate`; see "Starting gufo".
+`--decider-mode isolated` reads the text once for all the questions in a
+request, so many questions cost about as much as one. Always start the server
+with `--decider-mode isolated` for normal use; see "Starting gufo" for what
+the mode names mean.
 
 Then, in another terminal, ask it a question:
 
@@ -97,10 +98,18 @@ curl http://127.0.0.1:8080/v1/systemone \
   }'
 ```
 
-gufo answers with one line of JSON:
+gufo answers with one line of JSON (shown here over several lines, numbers rounded):
 
 ```json answer
-{"answers":{"team":{"type":"choice","probabilities":{"billing":0.00024665705365768946,"support":0.9994009533085669,"sales":0.0003523896377753679},"choice":"support","confidence":0.9991014299628502},"urgent":{"type":"noul","noul":0.8218424075292824}},"usage":{"input_tokens":134,"output_tokens":0,"sequences":1},"model":"pplx-decider-v1.3"}
+{
+  "answers": {
+    "team": {"type": "choice", "probabilities": {"billing": 0.0002, "support": 0.9994, "sales": 0.0004},
+             "choice": "support", "confidence": 0.9991},
+    "urgent": {"type": "noul", "noul": 0.8219}
+  },
+  "usage": {"input_tokens": 134, "output_tokens": 0, "sequences": 1},
+  "model": "pplx-decider-v1.3"
+}
 ```
 
 For Flash, put `pplx-decider-flash-v1.3` wherever these commands say
@@ -127,12 +136,29 @@ gufo serve decision --model pplx-decider-v1.3-Q8_0-bf16out.gguf \
 32768`, loading it added 3 seconds to startup and 1.3 GiB of memory, and left
 every other answer unchanged.
 
-`--decider-mode` is the one choice to make. Perplexity's default,
-`separate`, reads the text again for each question, so adding a question
-never changes another's answer. `isolated`, used in these examples, reads it
-once: 16 questions take about as long as one or two, and an answer can move
-a little with the other questions in the request. The guide's "Several
-questions in one request" has the numbers.
+**Start the server with `--decider-mode isolated`.** The two mode names are
+Perplexity's own, and they sound like synonyms in plain English because they
+name different parts of how the model runs:
+
+- `isolated` runs **one shared pass** for the whole request, using an
+  isolated-questions attention mask so questions cannot look directly at each
+  other. The state still looks at every question, so answers can move a little
+  with the other questions in the request.
+- `separate` (Perplexity's code default, kept here so the default matches)
+  runs a **separate pass** for each question, reading the whole state over
+  again every time. Adding a question never changes another's answer, at the
+  cost of running the model once per question.
+
+Always start the server in `isolated` mode. A single-question request on an
+`isolated` server runs the exact same pass as `separate`, so you can always
+mimic `separate` without restarting simply by sending that question on its
+own. For day-to-day work, run `pplx-decider-flash-v1.3` in `isolated` mode;
+when a call comes back with low confidence or high stakes, ask
+`pplx-decider-v1.3` (or another model) for a second opinion rather than
+relying on `separate`. Only start in `separate` mode for rare cases where a
+multi-question client needs zero drift — such as apples-to-apples benchmarks
+or scores tracked over time while the question list changes. The numbers are in
+[Several questions in one request](docs/how-to.md#several-questions-in-one-request).
 
 ## Fidelity
 
@@ -143,7 +169,7 @@ behaves differently on purpose.
 ## Weights
 
 We converted each model from Perplexity's weights: 8-bit layers and a 16-bit
-output layer. The files are on Hugging Face:
+output layer, and an int4 file with 4-bit feed-forward layers. The files are on Hugging Face:
 `ConjunctionCreature/pplx-decider-v1.3-GGUF` and
 `ConjunctionCreature/pplx-decider-flash-v1.3-GGUF`. Pictures also need the
 model's vision file, passed with `--mmproj`, and `locate` questions need the
@@ -152,16 +178,33 @@ vision file and folder made for the same model.
 
 | Model | Model file | Vision file | GPU memory, `--context` 8192 | GPU memory, `--context` 32768 |
 |---|---|---|---|---|
-| pplx-decider-v1.3 | `pplx-decider-v1.3-Q8_0-bf16out.gguf`, 29.8 GB | `mmproj-pplx-decider-v1.3-BF16.gguf`, 0.93 GB | 29.6–30.9 GB | 34.6–36.0 GB |
-| pplx-decider-flash-v1.3 | `pplx-decider-flash-v1.3-Q8_0-bf16out.gguf`, 5.8 GB | `mmproj-pplx-decider-flash-v1.3-BF16.gguf`, 0.68 GB | 6.0–6.8 GB | 9.4–10.3 GB |
+| pplx-decider-v1.3 | `pplx-decider-v1.3-Q8_0-bf16out.gguf`, 29.8 GB | `mmproj-pplx-decider-v1.3-BF16.gguf`, 0.93 GB | 29.8–32.3 GB | 34.8–37.4 GB |
+| pplx-decider-v1.3-int4 | `pplx-decider-v1.3-int4.gguf`, 20.5 GB | the same | 20.5–23.1 GB | 25.8–28.4 GB |
+| pplx-decider-flash-v1.3 | `pplx-decider-flash-v1.3-Q8_0-bf16out.gguf`, 5.8 GB | `mmproj-pplx-decider-flash-v1.3-BF16.gguf`, 0.68 GB | 6.0–7.3 GB | 9.3–10.7 GB |
+| pplx-decider-flash-v1.3-int4 | `pplx-decider-flash-v1.3-int4.gguf`, 5.0 GB | the same | 5.5–6.7 GB | 8.9–10.2 GB |
 
-GPU memory is the peak above idle in `gufo decide`, measured 2026-12-08: the
-low end with text only, the high end with the vision file or the
+GPU memory is the peak above idle in `gufo decide`, measured 2026-12-24: the
+low end with text only, the high end with the vision file and the
 `locate-span` folder loaded.
+
+The int4 files make the 27B 1.2 to 1.5 times as fast and Flash 1.03 to 1.13
+times, and change more answers ([Test results](#test-results)). They install
+under their own names, with the same vision file and `locate-span` folder, and
+need no other setting:
+
+```sh
+gufo model install pplx-decider-v1.3-int4
+```
 
 ## Install
 
-Needs gufo 0.40.0 or newer. From a checkout of this repo:
+Needs gufo 0.40.0 or newer. From gufo's extension registry:
+
+```sh
+gufo extension install pplx_decider
+```
+
+Or from a checkout of this repo:
 
 ```sh
 gufo extension install /absolute/path/to/this/repo
@@ -171,9 +214,10 @@ gufo builds the extension as a module in about 12 seconds and keeps it in its
 extensions folder (`GUFO_EXTENSIONS_DIR`). After upgrading gufo, run
 `gufo extension update` to rebuild it.
 
-With Nix, `flake.nix` builds gufo 0.40.0 with this extension inside. From a
-checkout, adding gufo's binary cache (without it, Nix compiles the ROCm
-toolchain first, which takes hours):
+With Nix, `flake.nix` builds gufo 0.45.0 with this extension inside, as a
+module. From a checkout, adding gufo's binary cache (without it, Nix compiles
+gufo and part of the ROCm toolchain first: 176 builds, 1 h 14 min on a Ryzen
+AI Max+ 395):
 
 ```sh
 nix build . --extra-experimental-features 'nix-command flakes' \
@@ -183,8 +227,8 @@ nix build . --extra-experimental-features 'nix-command flakes' \
 ```
 
 Nix applies the two `--option` settings only for a trusted user; otherwise
-put them in `nix.conf`. Built and answered a request on 2026-12-09 (Linux,
-`gfx1151`; about 14 minutes with the cache the first time).
+put them in `nix.conf`. Built without the cache and answered the request
+above, the same bytes as gufo's runtime image, on 2026-12-25 (Linux, `gfx1151`).
 
 ## Tests
 
@@ -195,7 +239,7 @@ against Perplexity's. `tests/README.md` says how to run it.
 ## Test results
 
 `tests/run.py` runs 13 checks on each model, with the extension installed as a
-module in gufo 0.40.0 (2026-12-09, version 0.1.2). Each check compares gufo's answers with
+module in gufo 0.45.0 (2026-12-24, commit `5c62ab3`). Each check compares gufo's answers with
 Perplexity's code and ends in one of three results:
 
 | Result | Meaning |
@@ -208,6 +252,8 @@ Perplexity's code and ends in one of three results:
 |---|---|---|---|
 | pplx-decider-v1.3 | 8 | 5 | 0 |
 | pplx-decider-flash-v1.3 | 7 | 6 | 0 |
+| pplx-decider-v1.3-int4 | 3 | 9 | 1: `locate` |
+| pplx-decider-flash-v1.3-int4 | 4 | 6 | 3: yes/no, `locate`, limits |
 
 How far gufo's numbers are from Perplexity's, over every number both give.
 Most are probabilities and confidences from 0 to 1, allowed 0.02; a score's
@@ -215,18 +261,21 @@ weighted level is allowed 0.02 for each step between levels.
 
 | Model | Numbers | Average gap | Largest gap | Over 0.02 | Answers changed at a near tie |
 |---|---|---|---|---|---|
-| pplx-decider-v1.3 | 596 | 0.004 | 0.090, a locate span; 0.036 for any other answer | 22 (4%) | 2 |
-| pplx-decider-flash-v1.3 | 547 | 0.005 | 0.072, a locate span; 0.047 for any other answer | 26 (5%) | 4 |
+| pplx-decider-v1.3 | 596 | 0.004 | 0.089, a locate span; 0.036 for any other answer | 22 (4%) | 2 |
+| pplx-decider-flash-v1.3 | 547 | 0.005 | 0.074, a locate span; 0.048 for any other answer | 25 (5%) | 4 |
+| pplx-decider-v1.3-int4 | 584 | 0.031 | 0.389, a locate span; 0.227 for any other answer | 201 (34%) | — |
+| pplx-decider-flash-v1.3-int4 | 525 | 0.036 | 0.387, a locate span; 0.513 for any other answer | 189 (36%) | — |
 
 Those six changed answers are each at a near tie;
-`tests/README.md` lists them. Flash also matches Perplexity's code run on the
+`tests/README.md` lists them, and what the int4 files change. Flash also matches Perplexity's code run on the
 CPU on 148 of 149 requests. [docs/QUALITY.md](docs/QUALITY.md) has the details
 and what is not covered.
 
 ## Benchmarks
 
 On the Strix Halo, one yes/no question about 1,900 tokens of text takes
-3.4 s on the 27B and 0.54 s on Flash; about 27,500 tokens take 59 s and 13 s.
+3.3 s on the 27B and 0.53 s on Flash (2.4 s and 0.50 s with the int4 files);
+about 27,500 tokens take 57 s and 11 s (44 s and 11 s).
 Asking 8 questions in `isolated` mode costs little more than one.
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every workload and how they
 were measured.
@@ -239,9 +288,10 @@ were measured.
   (`https://...`) or a file path is refused.
 - `--context` stops at 32,768 tokens. Longer text is refused with the number
   of tokens it needs.
-- A request can't be cancelled once it starts: gufo 0.40.0 gives decision
-  extensions no way to stop. If the client hangs up, the request still runs
-  to the end, and later requests wait for it.
+- A request can't be cancelled once it starts: gufo's decision interface
+  gives extensions no way to stop. If the client hangs up, the request still
+  runs to the end. Since gufo 0.45.0, a request still waiting in line is
+  dropped when its client hangs up.
 - Sending several requests at once adds no speed: gufo answers them one
   after another.
 

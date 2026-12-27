@@ -440,8 +440,7 @@ struct Encoder::Impl {
     heads = size("clip.vision.attention.head_count");
     // Only the compiled shape, a head of 64; ffn and blocks are free, but
     // every tensor below must match them.
-    if (heads != kHeads || hidden != 1024 || ffn == 0 ||
-        blocks == 0)
+    if (heads != kHeads || hidden != 1024 || ffn == 0 || blocks == 0)
       throw std::invalid_argument("unsupported Qwen vision size");
     const unsigned kHidden = hidden, kFfn = ffn, kMergeHidden = hidden * 4;
     expect("clip.vision.projection_dim", width);
@@ -559,8 +558,7 @@ struct Encoder::Impl {
     if (blas == nullptr)
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
-    lt = std::make_unique<HipblasLtGemm>(
-        HipblasLtGemmOptions{});
+    lt = std::make_unique<HipblasLtGemm>(HipblasLtGemmOptions{});
     PinnedUpload upload(stream);
     for (const auto& tensor : reader->GetTensors()) {
       if (tensor.name == "v.patch_embd.weight" ||

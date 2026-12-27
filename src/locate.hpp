@@ -63,6 +63,11 @@ private:
   gufo::safetensors::Header header_;
 };
 
+// Linear-attention key head geometry shared across host locate code (mirrors
+// kKeyHeads and kDim in src/engine.hip).
+inline constexpr std::size_t kKeyHeads = 16;
+inline constexpr std::size_t kRecurrentHeadDim = 128;
+
 // Order of linear-attention value heads in the GGUF: head `j * 16 + k` is the
 // checkpoint's head `k * per_key + j`, where per_key is 3 for the 27B and 2
 // for Flash. `data` is [rows, columns]; the heads fill the rows from `first`
@@ -75,6 +80,9 @@ std::vector<float> ReorderColumns(std::span<const float> data,
 class SpanHead {
 public:
   static constexpr std::size_t kWidth = 128;
+  static constexpr std::size_t kMaxSpan = 128;
+  static constexpr std::size_t kProposals = 128;
+  static constexpr double kCutoff = 0.5;
 
   // `hidden` is the model's width.
   SpanHead(TensorFile& file, std::size_t hidden);

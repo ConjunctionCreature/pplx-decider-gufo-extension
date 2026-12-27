@@ -151,6 +151,24 @@ Question ParseQuestion(const std::string& name, const Value& value) {
   return question;
 }
 
+void SplitRange(std::size_t context_tokens,
+                std::span<const std::size_t> chunk_tokens,
+                std::span<const Question> questions, std::size_t limit,
+                std::size_t begin, std::size_t end, std::vector<Range>& out) {
+  const std::size_t total = std::accumulate(
+      chunk_tokens.begin() + begin, chunk_tokens.begin() + end, context_tokens);
+  if (total <= limit) {
+    out.push_back({begin, end});
+    return;
+  }
+  if (end - begin == 1)
+    throw std::invalid_argument(TooLong(questions[begin].name, total, limit));
+  const std::size_t middle = begin + (end - begin) / 2;
+  SplitRange(context_tokens, chunk_tokens, questions, limit, begin, middle,
+             out);
+  SplitRange(context_tokens, chunk_tokens, questions, limit, middle, end, out);
+}
+
 }  // namespace
 
 std::string Quote(const std::string& name) {
@@ -196,22 +214,8 @@ std::vector<Range> SplitQuestions(std::size_t context_tokens,
                                   std::span<const Question> questions,
                                   std::size_t limit) {
   std::vector<Range> out;
-  const auto split = [&](const auto& self, std::size_t begin,
-                         std::size_t end) -> void {
-    const std::size_t total =
-        std::accumulate(chunk_tokens.begin() + begin,
-                        chunk_tokens.begin() + end, context_tokens);
-    if (total <= limit) {
-      out.push_back({begin, end});
-      return;
-    }
-    if (end - begin == 1)
-      throw std::invalid_argument(TooLong(questions[begin].name, total, limit));
-    const std::size_t middle = begin + (end - begin) / 2;
-    self(self, begin, middle);
-    self(self, middle, end);
-  };
-  split(split, 0, chunk_tokens.size());
+  SplitRange(context_tokens, chunk_tokens, questions, limit, 0,
+             chunk_tokens.size(), out);
   return out;
 }
 
@@ -221,21 +225,34 @@ std::string Code(std::size_t index) {
 
 // One pass, so a text full of control words still takes linear time. Every
 // word starts with "<|" and holds no other "<", so matches cannot overlap.
-std::string Neutralize(const std::string& text) {
+std::string Neutralize(std::string_view text,
+                       std::span<const std::string_view> extra) {
   std::string out;
   out.reserve(text.size());
   std::size_t done = 0;
-  for (std::size_t at = text.find("<|"); at != std::string::npos;
-       at = text.find("<|", at + 1)) {
-    for (const std::string_view word : kEscapes) {
-      if (text.compare(at, word.size(), word) != 0)
-        continue;
+  std::size_t at = text.find("<|");
+  while (at != std::string_view::npos) {
+    std::string_view match;
+    for (const std::string_view word : kEscapes)
+      if (text.substr(at).starts_with(word)) {
+        match = word;
+        break;
+      }
+    if (match.empty())
+      for (const std::string_view word : extra)
+        if (text.substr(at).starts_with(word)) {
+          match = word;
+          break;
+        }
+    if (!match.empty()) {
       out.append(text, done, at - done);
       out += "\xef\xbc\x9c";  // full-width <
-      out += word.substr(1, word.size() - 2);
+      out += match.substr(1, match.size() - 2);
       out += "\xef\xbc\x9e";  // full-width >
-      done = at + word.size();
-      break;
+      done = at + match.size();
+      at = text.find("<|", done);
+    } else {
+      at = text.find("<|", at + 2);
     }
   }
   out.append(text, done);
@@ -259,6 +276,9 @@ std::vector<std::string> ImageUrls(const Value& request) {
     return out;
   if (!images->is_array())
     throw std::invalid_argument("'images' must be a list");
+  if (images->size() > kMaxImages)
+    throw std::invalid_argument("A request can include at most " +
+                                std::to_string(kMaxImages) + " images");
   for (const Value& image : images->items()) {
     if (!image.is_string() || !image.str().starts_with("data:image/"))
       throw std::invalid_argument(
@@ -274,6 +294,9 @@ std::vector<Question> ParseQuestions(const Value& request) {
     throw std::invalid_argument("A request needs 'state' and 'questions'");
   if (!questions->is_object() || questions->empty())
     throw std::invalid_argument("A request needs at least one question");
+  if (questions->size() > kMaxQuestions)
+    throw std::invalid_argument("A request can ask at most " +
+                                std::to_string(kMaxQuestions) + " questions");
   std::vector<Question> out;
   for (const auto& [name, value] : questions->members()) {
     if (name.empty())

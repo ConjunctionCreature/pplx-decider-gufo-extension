@@ -1,181 +1,68 @@
 // 16-bit multiplies. Copied from Gufo's internal (not extension API)
 // src/families/qwen/kernels/prefill_fp16.hip at f81a286 (MIT, Copyright (c)
-// 2026 gufo contributors) and cut down to what this model uses: Q8_0, Q4_K,
-// Q5_K and Q6_K weights and the 256x256 tile Gufo picks for them. The block
-// layouts come from src/families/qwen/hip_common/quant_ops.hpp at the same
-// revision; Gufo derives them from ggml-org/llama.cpp (MIT). Weights are
-// scaled in FP32, rounded to FP16, multiplied by FP16 inputs and summed in
-// FP32.
-// SubBytes, RowBytes and the 16-byte loads are rewritten, not copied.
+// 2026 gufo contributors) and cut down to what this model uses: Q8_0 and BF16
+// weights and the 256x256 tile Gufo picks for them. The Q8_0 block layout comes
+// from src/families/qwen/hip_common/quant_ops.hpp at the same revision; Gufo
+// derives it from ggml-org/llama.cpp (MIT). Weights are scaled in FP32, rounded
+// to FP16, multiplied by FP16 inputs and summed in FP32.
+// RowBytes and the 16-byte loads are rewritten, not copied.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
-#include <type_traits>
+#include <string>
 
+#include "gpu_common.hpp"
 #include "half.hpp"
 
 namespace gufo::models::pplx_decider {
 namespace {
 
-using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
-using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
-
 using gufo::core::GgmlType;
 
-// GGUF weight blocks, as llama.cpp stores them.
+// GGUF Q8_0 weight block, as llama.cpp stores it.
 struct Q8_0Block {
   __half d;
   std::int8_t qs[32];
 };
-struct Q4KBlock {
-  __half d, dmin;
-  std::uint8_t scales[12];
-  std::uint8_t qs[128];
-};
-struct Q5KBlock {
-  __half d, dmin;
-  std::uint8_t scales[12];
-  std::uint8_t qh[32];
-  std::uint8_t qs[128];
-};
-struct Q6KBlock {
-  std::uint8_t ql[128];
-  std::uint8_t qh[64];
-  std::int8_t scales[16];
-  __half d;
-};
-static_assert(sizeof(Q8_0Block) == 34 && sizeof(Q4KBlock) == 144 &&
-              sizeof(Q5KBlock) == 176 && sizeof(Q6KBlock) == 210);
+static_assert(sizeof(Q8_0Block) == 34);
 
 // Bytes in one weight row of k numbers.
 std::size_t RowBytes(GgmlType type, std::size_t k) {
-  switch (type) {
-    case GgmlType::kQ8_0:
-      return k / 32 * sizeof(Q8_0Block);
-    case GgmlType::kQ4_K:
-      return k / 256 * sizeof(Q4KBlock);
-    case GgmlType::kQ5_K:
-      return k / 256 * sizeof(Q5KBlock);
-    case GgmlType::kQ6_K:
-      return k / 256 * sizeof(Q6KBlock);
-    case GgmlType::kBF16:
-      return k * 2;
-    default:
-      return 0;
-  }
+  if (type == GgmlType::kQ8_0)
+    return (k / 32) * sizeof(Q8_0Block);
+  if (type == GgmlType::kBF16)
+    return k * 2;
+  return 0;
 }
 
-// One 16-number piece of a weight row as stored: the raw bytes and the scales
-// that go with them. Fetched early, unpacked (Unpack) just before use.
+// One 16-number piece of a weight row as stored: raw bytes and (for Q8_0) its
+// scale. Fetched early, unpacked just before use.
 template<GgmlType Type>
 struct RawWeights {
-  std::uint32_t low[4],
-      high[Type == GgmlType::kQ5_K || Type == GgmlType::kQ6_K ||
-                   Type == GgmlType::kBF16
-               ? 4
-               : 1];
-  __half d, dmin;
-  unsigned sc0, sc1, sc2, sub;
-  int signed_scale;
+  static_assert(Type == GgmlType::kQ8_0 || Type == GgmlType::kBF16);
+  std::uint32_t low[4];
+  std::uint32_t high[Type == GgmlType::kBF16 ? 4 : 1];
+  __half d;
 };
-
-// The 16 numbers as small whole numbers q; each weight is q * scale - offset.
-struct Unpacked {
-  union {
-    std::int8_t q[16];
-    std::uint32_t w[4];
-  };
-  float scale, offset;
-};
-
-// Subtracts bias from each of four bytes at once.
-__device__ __forceinline__ std::uint32_t SubBytes(std::uint32_t v,
-                                                  std::uint32_t bias) {
-  return ((v | 0x80808080U) - bias) ^ 0x80808080U;
-}
 
 // Loads the sub-th 16-number piece of the row starting at row.
 template<GgmlType Type>
 __device__ __forceinline__ RawWeights<Type> LoadRaw(const void* row,
                                                     unsigned sub) {
   RawWeights<Type> r{};
-  r.sub = sub;
-  const unsigned sb = (sub / 2) % 8, lane = (sub % 2) * 16;
   if constexpr (Type == GgmlType::kBF16) {
-    const auto* p = static_cast<const std::uint8_t*>(row) + sub * 32;
+    const auto* p = static_cast<const std::uint8_t*>(row) + (sub * 32);
     __builtin_memcpy(r.low, p, 16);
     __builtin_memcpy(r.high, p + 16, 16);
-  } else if constexpr (Type == GgmlType::kQ8_0) {
+  } else {
     const auto& b = static_cast<const Q8_0Block*>(row)[sub / 2];
     r.d = b.d;
-    __builtin_memcpy(r.low, b.qs + lane, 16);
-  } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
-    using Block =
-        std::conditional_t<Type == GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
-    const auto& b = static_cast<const Block*>(row)[sub / 16];
-    r.d = b.d;
-    r.dmin = b.dmin;
-    r.sc0 = b.scales[sb & 3];
-    r.sc1 = b.scales[(sb & 3) + 4];
-    r.sc2 = b.scales[(sb & 3) + 8];
-    __builtin_memcpy(r.low, b.qs + (sb / 2) * 32 + lane, 16);
-    if constexpr (Type == GgmlType::kQ5_K)
-      __builtin_memcpy(r.high, b.qh + lane, 16);
-  } else {
-    static_assert(Type == GgmlType::kQ6_K);
-    const auto& b = static_cast<const Q6KBlock*>(row)[sub / 16];
-    const unsigned half = sb / 4, segment = sb % 4;
-    r.d = b.d;
-    r.signed_scale = b.scales[half * 8 + segment * 2 + (sub % 2)];
-    __builtin_memcpy(r.low, b.ql + half * 64 + (segment % 2) * 32 + lane, 16);
-    __builtin_memcpy(r.high, b.qh + half * 32 + lane, 16);
+    __builtin_memcpy(r.low, b.qs + ((sub % 2) * 16), 16);
   }
   return r;
-}
-
-template<GgmlType Type>
-__device__ __forceinline__ Unpacked Unpack(const RawWeights<Type>& r) {
-  Unpacked q;
-  q.offset = 0;
-  const unsigned sb = (r.sub / 2) % 8;
-  if constexpr (Type == GgmlType::kQ8_0) {
-    __builtin_memcpy(q.w, r.low, 16);
-    q.scale = __half2float(r.d);
-  } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
-    // Six-bit scale and minimum per 32 numbers, packed into 12 bytes.
-    const unsigned mask = 0U - (sb >> 2), lo = r.sc0 & 63,
-                   up = (r.sc2 & 15) | ((r.sc0 >> 6) << 4), lm = r.sc1 & 63,
-                   um = (r.sc2 >> 4) | ((r.sc1 >> 6) << 4);
-    q.scale = __half2float(r.d) * static_cast<float>(lo ^ ((lo ^ up) & mask));
-    q.offset =
-        __half2float(r.dmin) * static_cast<float>(lm ^ ((lm ^ um) & mask));
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-      q.w[i] = (r.low[i] >> (4 * (sb & 1))) & 0x0f0f0f0f;
-      if constexpr (Type == GgmlType::kQ5_K)
-        q.w[i] |= ((r.high[i] >> sb) & 0x01010101) << 4;
-    }
-  } else {
-    // Six bits per number, centred on 32; a signed scale per 16 numbers.
-    q.scale = __half2float(r.d) * static_cast<float>(r.signed_scale);
-    const unsigned seg = sb % 4;
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i)
-      q.w[i] = SubBytes(((r.low[i] >> (seg >= 2 ? 4 : 0)) & 0x0f0f0f0f) |
-                            (((r.high[i] >> (2 * seg)) & 0x03030303) << 4),
-                        0x20202020);
-  }
-  return q;
-}
-
-// Keeps the FP32 rounding before the FP16 one, as Gufo does. The empty asm
-// stops the compiler merging this conversion into the step that made value,
-// which changes rare halfway values. It emits no instruction; keep it.
-__device__ __forceinline__ __half RoundActivation(float value) {
-  asm volatile("" : "+v"(value));
-  return __float2half_rn(value);
 }
 
 // Permute 16-byte halves and the shared-memory row to avoid bank conflicts.
@@ -197,26 +84,40 @@ __device__ __forceinline__ void StoreSwizzled(short* p, uint4 lo, uint4 hi,
 }
 
 // y[token][row] = sum over k of w[row][k] * x[token][k]. With SwiGLU, y is
-// FP16 silu(gate) * that sum instead. k must be a
-// multiple of 64 for Q8_0 and BF16, and of 256 for the K formats.
+// FP16 silu(gate) * that sum instead. k must be a multiple of 64.
 // Tiles of BM rows x BM tokens, BM * 4 threads. Every output gets the same
-// steps over k whatever the tile, so both sizes give identical answers.
+// steps over k whatever the tile, so all tile sizes give identical answers.
 // With lora_b (BF16, [m][lora_k]), y also gets lora_b times lora_x (FP16,
 // [batch][lora_k]): the locate adapter's B, summed apart and added at the
 // end, as a second multiply adding into y would.
-template<GgmlType Type, bool SwiGLU, int BM = 256, bool Lora = false>
+// Pair: w is the gate weight and w2 the up weight, m rows each. Row tiles
+// alternate gate, up, so each wave holds both for the same 16 rows and writes
+// y = FP16 silu(gate) * up, the SwiGLU HalfGemm's answer without the FP32 gate.
+// Group: w, y and m come from `parts`, by row tile: up to kHalfParts weights
+// multiplied by the same x in one launch, each as its own HalfGemm would.
+struct Parts {
+  const void* w[kHalfParts];
+  float* y[kHalfParts];
+  int m[kHalfParts];
+  int end[kHalfParts];  // one past each part's last row tile
+};
+template<GgmlType Type, bool SwiGLU, int BM = 256, bool Lora = false,
+         bool Pair = false, bool Group = false>
 __launch_bounds__(BM * 4) __global__
     void HalfGemm(const void* __restrict__ w, const short* __restrict__ x,
                   float* __restrict__ y, int batch, int m, int k,
                   const float* __restrict__ gate, std::size_t row_bytes,
                   const void* __restrict__ lora_b,
-                  const short* __restrict__ lora_x, int lora_k) {
+                  const short* __restrict__ lora_x, int lora_k,
+                  const void* __restrict__ w2 = nullptr, Parts parts = {}) {
   // 256 rows x 256 tokens per block, 8 x 4 waves, 4 steps of 16 per load;
   // 128 x 128, 4 x 4 waves, for short prompts; or 64 x 64, 4 x 2 waves, for
   // weights with few rows.
   constexpr int BN = BM, BK = 4, WN = BM >= 128 ? 4 : 2;
   constexpr int RW = BM * BK / 32 / WN;  // waves along the rows
   constexpr int WRS = BM / 16 / RW, WTS = BN / 16 / WN;
+  static_assert(!Pair || (WRS == 2 && !SwiGLU && !Lora));
+  static_assert(!Group || (!Pair && !SwiGLU && !Lora));
   __shared__ short s_a[BK][BM / 16][16][16];
   __shared__ short s_b[BK][BN / 16][16][16];
 
@@ -227,15 +128,27 @@ __launch_bounds__(BM * 4) __global__
   const unsigned first = (blockIdx.y >> 3) << 3,
                  within = (blockIdx.y & 7) * gridDim.x + blockIdx.x,
                  rows = min(8U, gridDim.y - first);
-  const int r_block = static_cast<int>(first + within % rows) * BM,
-            t_block = static_cast<int>(within / rows) * BN;
+  int r_block = static_cast<int>(first + within % rows) * BM;
+  const int t_block = static_cast<int>(within / rows) * BN;
+  if constexpr (Group) {
+    const int tile = r_block / BM;
+    int p = 0;
+    while (p + 1 < static_cast<int>(kHalfParts) && tile >= parts.end[p])
+      ++p;
+    r_block = (tile - (p ? parts.end[p - 1] : 0)) * BM;
+    w = parts.w[p];
+    y = parts.y[p];
+    m = parts.m[p];
+  }
 
   // Each thread loads one 16-wide piece of one weight row and one token.
   // Rows and tokens past the end read the last one; the store skips them.
   const int row = tid / BK, ks = tid % BK, placed = row ^ ks;
+  const int w_index =
+      Pair ? (r_block / 2) + (row / 32 * 16) + (row % 16) : r_block + row;
   const auto* w_row =
-      static_cast<const std::uint8_t*>(w) +
-      static_cast<std::size_t>(min(r_block + row, m - 1)) * row_bytes;
+      static_cast<const std::uint8_t*>(Pair && (row / 16 % 2) ? w2 : w) +
+      static_cast<std::size_t>(min(w_index, m - 1)) * row_bytes;
   const short* x_row =
       x + static_cast<std::size_t>(min(t_block + row, batch - 1)) * k;
 
@@ -271,16 +184,13 @@ __launch_bounds__(BM * 4) __global__
           packed.f[j] = static_cast<_Float16>(
               __uint_as_float(static_cast<std::uint32_t>(bits.h[j]) << 16));
       } else {
-        const Unpacked q = Unpack<T>(raw);
+        std::int8_t q[16];
+        __builtin_memcpy(q, raw.low, 16);
+        const float scale = __half2float(raw.d);
 #pragma unroll
         for (int j = 0; j < 16; ++j)
-          // Q8_0 has no offset; a bare multiply keeps 8-bit answers
-          // byte-identical.
-          packed.f[j] = static_cast<_Float16>(
-              T == GgmlType::kQ8_0
-                  ? __fmul_rn(q.scale, static_cast<float>(q.q[j]))
-                  : __fsub_rn(__fmul_rn(q.scale, static_cast<float>(q.q[j])),
-                              q.offset));
+          packed.f[j] =
+              static_cast<_Float16>(__fmul_rn(scale, static_cast<float>(q[j])));
       }
       StoreSwizzled(&s_a[ks][placed / 16][placed % 16][0], packed.u[0],
                     packed.u[1], row);
@@ -336,6 +246,24 @@ __launch_bounds__(BM * 4) __global__
   }
 
   const int hi = lane / 16;
+  if constexpr (Pair) {
+    const int r = (r_block / 2) + (wr * 16) + sl;
+#pragma unroll
+    for (int j = 0; j < WTS; ++j) {
+      const int t0 = t_block + ((wt * WTS + j) * 16);
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        const int token = t0 + 2 * l + hi;
+        if (r >= m || token >= batch)
+          continue;
+        const float g = acc[0][j][l];
+        const float sig = 1.0F / (1.0F + expf(-g));
+        reinterpret_cast<__half*>(y)[std::size_t(token) * m + r] =
+            RoundActivation(__fmul_rn(g * sig, acc[1][j][l]));
+      }
+    }
+    return;
+  }
 #pragma unroll
   for (int i = 0; i < WRS; ++i) {
 #pragma unroll
@@ -362,13 +290,20 @@ __launch_bounds__(BM * 4) __global__
 }
 
 // x += add (when given), then out = FP16 of RMS-normalised x times weight.
+// Each thread keeps its values in registers, so x and add are read once.
+constexpr std::size_t kNormPerThread = 20;  // 5120 wide, 256 threads
 __global__ void HalfNorm(float* x, const float* add, const float* weight,
                          __half* out, std::size_t dim, float eps) {
   const std::size_t base = blockIdx.x * dim, tid = threadIdx.x;
+  float v[kNormPerThread];
   float sum_sq = 0;
-  for (std::size_t i = tid; i < dim; i += 256) {
-    const float v = add ? __fadd_rn(x[base + i], add[base + i]) : x[base + i];
-    sum_sq += v * v;
+#pragma unroll
+  for (std::size_t k = 0; k < kNormPerThread; ++k) {
+    const std::size_t i = tid + (k * 256);
+    if (i < dim) {
+      v[k] = add ? __fadd_rn(x[base + i], add[base + i]) : x[base + i];
+      sum_sq += v[k] * v[k];
+    }
   }
   __shared__ float sums[256];
   sums[tid] = sum_sq;
@@ -379,10 +314,14 @@ __global__ void HalfNorm(float* x, const float* add, const float* weight,
     __syncthreads();
   }
   const float inv = rsqrtf(sums[0] / static_cast<float>(dim) + eps);
-  for (std::size_t i = tid; i < dim; i += 256) {
-    const float v = add ? __fadd_rn(x[base + i], add[base + i]) : x[base + i];
-    x[base + i] = v;
-    out[base + i] = RoundActivation(__fmul_rn(v * inv, weight[i]));
+#pragma unroll
+  for (std::size_t k = 0; k < kNormPerThread; ++k) {
+    const std::size_t i = tid + (k * 256);
+    if (i < dim) {
+      if (add)
+        x[base + i] = v[k];
+      out[base + i] = RoundActivation(__fmul_rn(v[k] * inv, weight[i]));
+    }
   }
 }
 
@@ -426,7 +365,7 @@ void HalfNormGate(const float* raw, const float* norm, const float* gate,
                   void* out, std::size_t batch, std::size_t heads,
                   std::size_t dim) {
   if (dim != 128)
-    throw std::runtime_error("HalfNormGate: heads must be 128 wide");
+    throw std::invalid_argument("HalfNormGate: heads must be 128 wide");
   NormGate<<<dim3(heads, batch), 128>>>(raw, norm, gate,
                                         static_cast<__half*>(out), heads * dim,
                                         static_cast<unsigned>(dim));
@@ -434,6 +373,8 @@ void HalfNormGate(const float* raw, const float* norm, const float* gate,
 
 void HalfAddNorm(float* x, const float* add, const float* weight, void* out,
                  std::size_t batch, std::size_t dim, float eps) {
+  if (dim > kNormPerThread * 256)
+    throw std::invalid_argument("HalfAddNorm: wider than 5120");
   HalfNorm<<<batch, 256>>>(x, add, weight, static_cast<__half*>(out), dim, eps);
 }
 
@@ -480,9 +421,68 @@ void Launch(const void* w, const void* x, void* y, std::size_t batch,
 }  // namespace
 
 bool HalfReads(GgmlType type) {
-  return type == GgmlType::kQ8_0 || type == GgmlType::kQ4_K ||
-         type == GgmlType::kQ5_K || type == GgmlType::kQ6_K ||
-         type == GgmlType::kBF16;
+  return type == GgmlType::kQ8_0 || type == GgmlType::kBF16;
+}
+
+void HalfMultiplyPair(GgmlType type, const void* gate_w, const void* up_w,
+                      const void* x, void* y, std::size_t batch, std::size_t m,
+                      std::size_t k) {
+  if (!HalfReads(type) || k % 64 != 0)
+    throw std::invalid_argument("paired 16-bit multiply: bad weights");
+  const auto run = [&]<GgmlType T, int BM>() {
+    const dim3 grid((batch + BM - 1) / BM, (2 * m + BM - 1) / BM);
+    HalfGemm<T, false, BM, false, true><<<grid, BM * 4>>>(
+        gate_w, static_cast<const short*>(x), static_cast<float*>(y),
+        static_cast<int>(batch), static_cast<int>(m), static_cast<int>(k),
+        nullptr, RowBytes(T, k), nullptr, nullptr, 0, up_w);
+  };
+  const auto by_size = [&]<GgmlType T>() {
+    batch <= 128 ? run.template operator()<T, 128>()
+                 : run.template operator()<T, 256>();
+  };
+  type == GgmlType::kQ8_0 ? by_size.template operator()<GgmlType::kQ8_0>()
+                          : by_size.template operator()<GgmlType::kBF16>();
+}
+
+void HalfMultiplyGroup(GgmlType type, const HalfPart* parts, std::size_t count,
+                       const void* x, std::size_t batch, std::size_t k) {
+  if (!HalfReads(type) || k % 64 != 0 || count == 0 || count > kHalfParts)
+    throw std::invalid_argument("grouped 16-bit multiply: bad weights");
+  const bool small = parts[0].m <= 64;
+  for (std::size_t i = 0; i < count; ++i)
+    if ((parts[i].m <= 64) != small || parts[i].m == 0)
+      throw std::invalid_argument(
+          "grouped 16-bit multiply: parts must all be over 64 rows or all "
+          "64 or fewer");
+  const auto run = [&]<GgmlType T, int BM>() {
+    Parts p{};
+    int tiles = 0;
+    for (std::size_t i = 0; i < kHalfParts; ++i) {
+      const HalfPart& part = parts[std::min(i, count - 1)];
+      if (i < count)
+        tiles += static_cast<int>((part.m + BM - 1) / BM);
+      p.w[i] = part.w;
+      p.y[i] = part.y;
+      p.m[i] = static_cast<int>(part.m);
+      p.end[i] = tiles;
+    }
+    const dim3 grid((batch + BM - 1) / BM, static_cast<unsigned>(tiles));
+    HalfGemm<T, false, BM, false, false, true><<<grid, BM * 4>>>(
+        nullptr, static_cast<const short*>(x), nullptr, static_cast<int>(batch),
+        0, static_cast<int>(k), nullptr, RowBytes(T, k), nullptr, nullptr, 0,
+        nullptr, p);
+  };
+  // The same tile sizes HalfMultiply picks.
+  const auto by_size = [&]<GgmlType T>() {
+    if (small)
+      run.template operator()<T, 64>();
+    else if (batch <= 128)
+      run.template operator()<T, 128>();
+    else
+      run.template operator()<T, 256>();
+  };
+  type == GgmlType::kQ8_0 ? by_size.template operator()<GgmlType::kQ8_0>()
+                          : by_size.template operator()<GgmlType::kBF16>();
 }
 
 void HalfMultiply(GgmlType type, const void* w, const void* x, void* y,
@@ -490,38 +490,23 @@ void HalfMultiply(GgmlType type, const void* w, const void* x, void* y,
                   const float* gate, const void* lora_b, const void* lora_x,
                   std::size_t lora_k) {
   if (!HalfReads(type))
-    throw std::runtime_error(
-        "16-bit multiply reads Q8_0, Q4_K, Q5_K, Q6_K and BF16 weights, "
-        "not " +
+    throw std::invalid_argument(
+        "16-bit multiply reads Q8_0 and BF16 weights, not " +
         std::string(gufo::core::ToString(type)));
-  const std::size_t block =
-      type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ? 64 : 256;
-  if (k % block != 0)
-    throw std::runtime_error("16-bit multiply: rows of " + std::to_string(k) +
-                             " " + std::string(gufo::core::ToString(type)) +
-                             " weights must be a multiple of " +
-                             std::to_string(block) + " long");
+  if (k % 64 != 0)
+    throw std::invalid_argument("16-bit multiply: rows of " +
+                                std::to_string(k) + " " +
+                                std::string(gufo::core::ToString(type)) +
+                                " weights must be a multiple of 64 long");
   if (lora_b && (!lora_x || lora_k == 0 || lora_k % 64 != 0))
-    throw std::runtime_error(
+    throw std::invalid_argument(
         "16-bit multiply: the adapter needs its input and a rank that is a "
         "multiple of 64");
-  switch (type) {
-    case GgmlType::kQ8_0:
-      return Launch<GgmlType::kQ8_0>(w, x, y, batch, m, k, gate, lora_b, lora_x,
-                                     lora_k);
-    case GgmlType::kQ4_K:
-      return Launch<GgmlType::kQ4_K>(w, x, y, batch, m, k, gate, lora_b, lora_x,
-                                     lora_k);
-    case GgmlType::kQ5_K:
-      return Launch<GgmlType::kQ5_K>(w, x, y, batch, m, k, gate, lora_b, lora_x,
-                                     lora_k);
-    case GgmlType::kBF16:
-      return Launch<GgmlType::kBF16>(w, x, y, batch, m, k, gate, lora_b, lora_x,
-                                     lora_k);
-    default:
-      return Launch<GgmlType::kQ6_K>(w, x, y, batch, m, k, gate, lora_b, lora_x,
-                                     lora_k);
-  }
+  if (type == GgmlType::kQ8_0)
+    return Launch<GgmlType::kQ8_0>(w, x, y, batch, m, k, gate, lora_b, lora_x,
+                                   lora_k);
+  return Launch<GgmlType::kBF16>(w, x, y, batch, m, k, gate, lora_b, lora_x,
+                                 lora_k);
 }
 
 namespace {

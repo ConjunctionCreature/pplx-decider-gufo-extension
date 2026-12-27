@@ -36,7 +36,7 @@ Options for both commands:
 | Option | What it does |
 |---|---|
 | `--mmproj FILE` | the vision file; needed for pictures |
-| `--decider-mode isolated` | reads the text once for all questions, so many questions cost about as much as one or two; answers can move a little (default `separate`: reads it again for each question); see "Several questions in one request" |
+| `--decider-mode isolated` | **recommended:** reads the text once for all questions, so many questions cost about as much as one or two; a 1-question request still runs the exact same pass as `separate` (code default: `separate`, one full pass per question); see "Several questions in one request" |
 | `--decider-locate DIR` | the `locate-span` folder from the model's checkpoint, or its `locate_config.json` (the path `gufo model install` prints); needed for `locate` questions |
 | `--context N` | the most tokens one pass may use; 32,768 at most; gufo's default is 8,192 |
 
@@ -318,23 +318,37 @@ Tested by `tests/fixtures/cases/structure.jsonl`.
 
 ## Several questions in one request
 
-A request can ask any number of questions about the same state. The answers
+A request can ask up to 128 questions about the same state. The answers
 come back in the order the questions were sent.
 
-There are two ways to answer them. The mode is set with `--decider-mode` when
-gufo starts, for every request it serves; a request cannot pick its own.
-`separate` is the default.
+There are two ways to answer them, set with `--decider-mode` when gufo starts
+for every request it serves. The two names are Perplexity's own, and they
+sound like synonyms in plain English because they name different parts of how
+the model runs:
+
+- `isolated` runs **one shared pass** for the whole request, using an
+  isolated-questions attention mask so questions cannot look directly at each
+  other. The state still looks at every question, so answers can move a little
+  with the other questions in the request.
+- `separate` (the code default, kept to match Perplexity's Python SDK) runs a
+  **separate pass** for each question, reading the whole state over again
+  every time. Adding a question never changes another's answer.
 
 Nothing is cached between questions or between requests: in `separate` mode
 the model reads the whole state again for every question, and a second
 request about the same state is read from the start.
 
-| Mode | How it works | Speed | Answers |
+| Mode | What the name means | Speed | Answers |
 |---|---|---|---|
-| `separate` (default) | reads the state again for each question | 16 questions take 16 times as long as one | adding a question never changes another's answer |
-| `isolated` (`--decider-mode isolated`) | reads the state once for all questions | 16 questions take about as long as one or two | answers can move with the other questions |
+| `isolated` (`--decider-mode isolated`, **recommended**) | one shared pass; questions don't look directly at each other, but the state sees all of them | 16 questions take about as long as one or two | answers can move with the other questions; a 1-question request is identical to `separate` |
+| `separate` (code default) | one separate pass per question; re-reads the state every time | 16 questions take 16 times as long as one | adding a question never changes another's answer |
 
-### Why isolated mode is worth knowing about
+### Why to always start the server in isolated mode
+
+Start the server with `--decider-mode isolated`. A single-question request on
+an `isolated` server runs the exact same pass as `separate`, so you never lose
+access to `separate` answers — if you ever want a question answered with no
+other questions in view, just send it in its own request.
 
 In `isolated` mode, extra questions are almost free. That turns "one question
 per document" into "a whole checklist per document":
@@ -368,10 +382,14 @@ answers can move. On the same tests:
   answers changed: 5 became wrong and 7 became right, 260 right to 262 with
   15 other questions.
 
-Use `isolated` when you ask several questions about the same state and speed
-matters. Keep `separate` when an answer must not depend on which other
-questions are asked, for example a score you track for months while the
-question list changes.
+Always start the server in `isolated` mode for normal use — especially with
+`pplx-decider-flash-v1.3`. If a call has low confidence or high stakes,
+switching to `separate` is rarely what saves you: ask `pplx-decider-v1.3` (or
+another model) for a second opinion, or re-send that one question on its own
+to check it without peer questions. Start in `separate` mode only for the rare
+cases where a multi-question client needs zero drift — apples-to-apples
+benchmarks against other models or Perplexity's published numbers, or a score
+tracked over months while the question list changes.
 
 This request is
 answered in `separate` mode:
@@ -435,8 +453,8 @@ or WebP: `"images": ["data:image/jpeg;base64,/9j/4AAQ..."]`. A web address
 need `--mmproj FILE`.
 
 Pictures belong to the whole request, like the state: every question is
-asked about the state and all the pictures together. To ask about one picture
-alone, send it in its own request.
+asked about the state and all the pictures together (up to 16 per request).
+To ask about one picture alone, send it in its own request.
 
 Pictures bigger than 1,638,400 pixels (1.6 MP) are shrunk to that size,
 keeping their shape. A 1.6 MP picture uses about 1,600 tokens of the limit.
@@ -508,6 +526,9 @@ Tested by `tests/fixtures/cases/images.jsonl`.
 
 ## Limits
 
+- **Questions:** 1 to 128 per request.
+- **Images:** up to 16 per request; decoding stops early if the images and
+  state already exceed `--context`.
 - **Options:** 1 to 255 per `choice` question, 2 to 255 levels per `score`
   question.
 - **Length:** one pass holds at most `--context` tokens (32,768 at most).
