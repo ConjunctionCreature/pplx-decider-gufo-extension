@@ -1,0 +1,356 @@
+{
+  "schema": "gufo-benchmarks/2",
+  "model": {
+    "id": "pplx-decider-v1.3",
+    "name": "pplx-decider v1.3 (27B)",
+    "category": "decision",
+    "summary": "Perplexity pplx-decider v1.3 (27B), Q8_0 GGUF with a BF16 output layer, served by gufo's pplx_decider extension 0.2.0.",
+    "variants": {
+      "default": {
+        "label": "Q8_0, BF16 output layer"
+      }
+    }
+  },
+  "hosts": {
+    "db2a433ef8718851de35931fccacabcbcac1a5346b9431fc897f9cbc7640f074": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 16.2.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 40,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.3.5",
+      "memoryTotalBytes": 133627912192,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "10.1.0",
+      "schemaVersion": "1.0.0",
+      "platform": "Strix Halo"
+    }
+  },
+  "engines": {
+    "gufo": {
+      "name": "Gufo",
+      "role": "subject"
+    }
+  },
+  "runs": {
+    "gufo-2026-12-26-3b440f24-requests": {
+      "engine": "gufo",
+      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "dirty": false,
+      "build": "nix-release",
+      "command": [
+        "gufo",
+        "serve",
+        "--port",
+        "49985",
+        "decision",
+        "--model",
+        "pplx-decider-v1.3-Q8_0-bf16out.gguf",
+        "--served-model-name",
+        "bench",
+        "--mmproj",
+        "mmproj-pplx-decider-v1.3-BF16.gguf"
+      ],
+      "notes": [
+        "requests of tools/gufo/model_bench/decision, a different ticket number in each; one at a time, median of 10 after 1 warm-up per row",
+        "input tokens per request (usage.input_tokens): text, 32 words, 1 question: 112; text, 512 words, 1 question: 635; text, 4096 words, 1 question: 4536; text, 512 words, 16 questions: 10243; image, 32 words, 1 question: 1143"
+      ],
+      "date": "2026-12-26",
+      "host": "db2a433ef8718851de35931fccacabcbcac1a5346b9431fc897f9cbc7640f074",
+      "extension": {
+        "name": "pplx_decider",
+        "version": "0.2.0",
+        "revision": "cb97875a94c39376d1ff903fe9ac78afdd05d4bf"
+      }
+    },
+    "gufo-2026-12-26-3b440f24-loading": {
+      "engine": "gufo",
+      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "dirty": false,
+      "build": "nix-release",
+      "command": [
+        "gufo",
+        "serve",
+        "--port",
+        "46209",
+        "decision",
+        "--model",
+        "pplx-decider-v1.3-Q8_0-bf16out.gguf",
+        "--served-model-name",
+        "bench",
+        "--mmproj",
+        "mmproj-pplx-decider-v1.3-BF16.gguf"
+      ],
+      "notes": [
+        "file cache dropped before each launch; readiness = HTTP 200 on /ready"
+      ],
+      "date": "2026-12-26",
+      "host": "db2a433ef8718851de35931fccacabcbcac1a5346b9431fc897f9cbc7640f074",
+      "extension": {
+        "name": "pplx_decider",
+        "version": "0.2.0",
+        "revision": "cb97875a94c39376d1ff903fe9ac78afdd05d4bf"
+      }
+    },
+    "gufo-2026-12-26-3b440f24-memory": {
+      "engine": "gufo",
+      "version": "3b440f2445c2901626220821dc0f0ebb7b6a52c1",
+      "dirty": false,
+      "build": "nix-release",
+      "command": [
+        "gufo",
+        "serve",
+        "--port",
+        "41975",
+        "decision",
+        "--model",
+        "pplx-decider-v1.3-Q8_0-bf16out.gguf",
+        "--served-model-name",
+        "bench",
+        "--mmproj",
+        "mmproj-pplx-decider-v1.3-BF16.gguf"
+      ],
+      "notes": [
+        "peak device-global hipMemGetInfo used (total - free), sampled every 100 ms, minus the use before each row's server started (GiB: text 0.01, image 0.01)",
+        "text is three rounds of 4,096 words with 1 question and 512 words with 16 questions; image and audio are three requests each"
+      ],
+      "date": "2026-12-26",
+      "host": "db2a433ef8718851de35931fccacabcbcac1a5346b9431fc897f9cbc7640f074",
+      "extension": {
+        "name": "pplx_decider",
+        "version": "0.2.0",
+        "revision": "cb97875a94c39376d1ff903fe9ac78afdd05d4bf"
+      }
+    }
+  },
+  "suites": [
+    {
+      "id": "requests",
+      "title": "Decision requests",
+      "fixed": {
+        "concurrency": 1
+      },
+      "axes": [
+        "workload",
+        "input_words",
+        "questions"
+      ],
+      "metrics": [
+        "request_median_s",
+        "decisions_per_s",
+        "input_tok_s"
+      ],
+      "description": "One request at a time; the words are those of the text beside the questions, and a picture or a recording adds to them.",
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "text",
+            "input_words": 32,
+            "questions": 1
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 0.256818
+            },
+            "decisions_per_s": {
+              "value": 3.893804,
+              "digits": 1
+            },
+            "input_tok_s": {
+              "value": 436.106081,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-requests"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "text",
+            "input_words": 512,
+            "questions": 1
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 1.216676
+            },
+            "decisions_per_s": {
+              "value": 0.821912,
+              "digits": 1
+            },
+            "input_tok_s": {
+              "value": 521.913999,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-requests"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "text",
+            "input_words": 4096,
+            "questions": 1
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 7.825304
+            },
+            "decisions_per_s": {
+              "value": 0.127791,
+              "digits": 1
+            },
+            "input_tok_s": {
+              "value": 579.658017,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-requests"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "text",
+            "input_words": 512,
+            "questions": 16
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 19.581228
+            },
+            "decisions_per_s": {
+              "value": 0.817109,
+              "digits": 1
+            },
+            "input_tok_s": {
+              "value": 523.103053,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-requests"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "image",
+            "input_words": 32,
+            "questions": 1
+          },
+          "status": "measured",
+          "metrics": {
+            "request_median_s": {
+              "value": 2.554365
+            },
+            "decisions_per_s": {
+              "value": 0.391487,
+              "digits": 1
+            },
+            "input_tok_s": {
+              "value": 447.469351,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-requests"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "audio",
+            "input_words": 32,
+            "questions": 1
+          },
+          "status": "unsupported",
+          "reason": "The model takes text and pictures.",
+          "run": "gufo-2026-12-26-3b440f24-requests"
+        }
+      ]
+    },
+    {
+      "id": "loading",
+      "title": "Loading time",
+      "fixed": {},
+      "axes": [
+        "model_variant"
+      ],
+      "metrics": [
+        "load_ready_s"
+      ],
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "model_variant": "default"
+          },
+          "status": "measured",
+          "metrics": {
+            "load_ready_s": {
+              "value": 7.155257,
+              "digits": 2
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-loading"
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "title": "Memory occupation",
+      "fixed": {},
+      "axes": [
+        "workload"
+      ],
+      "metrics": [
+        "peak_device_memory_bytes"
+      ],
+      "description": "Peak device memory of the server over its longest canonical text request, the 16-question one, or one with a picture or a recording.",
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "text"
+          },
+          "status": "measured",
+          "metrics": {
+            "peak_device_memory_bytes": {
+              "value": 29759717376
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-memory"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "image"
+          },
+          "status": "measured",
+          "metrics": {
+            "peak_device_memory_bytes": {
+              "value": 31053266944
+            }
+          },
+          "run": "gufo-2026-12-26-3b440f24-memory"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "audio"
+          },
+          "status": "unsupported",
+          "reason": "The model takes text and pictures.",
+          "run": "gufo-2026-12-26-3b440f24-memory"
+        }
+      ]
+    }
+  ]
+}

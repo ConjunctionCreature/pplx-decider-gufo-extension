@@ -1,0 +1,257 @@
+{
+  "schema": "gufo-benchmark-samples/1",
+  "samples": [
+    {
+      "kind": "decision",
+      "set": "standard",
+      "id": "receipt",
+      "title": "What does the receipt show?",
+      "image": "decision-receipt.webp",
+      "media": "A drawn receipt of an invented cafe: a total of 27.40 EUR and two card payments of that amount, stamped CHARGED TWICE.",
+      "input": "A customer sent this picture.",
+      "questions": {
+        "twice": {
+          "type": "noul",
+          "instructions": "Does the receipt in the picture show the same card payment twice?"
+        },
+        "place": {
+          "type": "choice",
+          "instructions": "What kind of business printed the receipt?",
+          "criteria": {
+            "cafe": "A cafe",
+            "garage": "A car repair shop",
+            "pharmacy": "A pharmacy"
+          }
+        }
+      },
+      "expected": {
+        "twice": true,
+        "place": "cafe"
+      },
+      "answers": {
+        "twice": {
+          "type": "noul",
+          "noul": 0.39003790483615436
+        },
+        "place": {
+          "type": "choice",
+          "probabilities": {
+            "cafe": 0.9992934175380825,
+            "garage": 0.0002625158169843043,
+            "pharmacy": 0.0004440666449331442
+          },
+          "choice": "cafe",
+          "confidence": 0.9989401263071238
+        }
+      },
+      "run": "gufo-2026-12-26-3b440f24-requests"
+    },
+    {
+      "kind": "decision",
+      "set": "standard",
+      "id": "refund",
+      "title": "Is this a refund request?",
+      "input": "Hello, I was charged two times for order 5512. Please send one of the payments back to my card. Thank you!",
+      "questions": {
+        "refund": {
+          "type": "noul",
+          "instructions": "Is the customer asking for a refund?"
+        },
+        "angry": {
+          "type": "noul",
+          "instructions": "Does the customer insult anyone?"
+        }
+      },
+      "expected": {
+        "refund": true,
+        "angry": false
+      },
+      "answers": {
+        "refund": {
+          "type": "noul",
+          "noul": 0.993118200797599
+        },
+        "angry": {
+          "type": "noul",
+          "noul": 0.0007251440569185543
+        }
+      },
+      "run": "gufo-2026-12-26-3b440f24-requests"
+    },
+    {
+      "kind": "decision",
+      "set": "standard",
+      "id": "review",
+      "title": "Three questions about one review",
+      "input": "The headphones sound great and the battery lasts for days. The left ear pad came off after a week, though, and the shop took ten days to send a new one.",
+      "questions": {
+        "praise": {
+          "type": "noul",
+          "instructions": "Does the reviewer praise the sound?"
+        },
+        "problem": {
+          "type": "choice",
+          "instructions": "What went wrong with the product?",
+          "criteria": {
+            "battery": "The battery",
+            "ear_pad": "An ear pad",
+            "sound": "The sound",
+            "nothing": "Nothing"
+          }
+        },
+        "rating": {
+          "type": "score",
+          "instructions": "How satisfied is the reviewer overall?",
+          "criteria": [
+            "Not at all",
+            "Partly",
+            "Completely"
+          ]
+        }
+      },
+      "expected": {
+        "praise": true,
+        "problem": "ear_pad",
+        "rating": 1
+      },
+      "answers": {
+        "praise": {
+          "type": "noul",
+          "noul": 0.9981624190215507
+        },
+        "problem": {
+          "type": "choice",
+          "probabilities": {
+            "battery": 0.0003150836416250328,
+            "ear_pad": 0.9983315386882087,
+            "sound": 0.00025472482523630416,
+            "nothing": 0.001098652844930128
+          },
+          "choice": "ear_pad",
+          "confidence": 0.9977753849176115
+        },
+        "rating": {
+          "type": "score",
+          "probabilities": {
+            "0": 0.02591490757807052,
+            "1": 0.8885340911872153,
+            "2": 0.08555100123471403
+          },
+          "legend": {
+            "0": "Not at all",
+            "1": "Partly",
+            "2": "Completely"
+          },
+          "score": 1.0596360936566434,
+          "confidence": 0.8328011367808231
+        }
+      },
+      "run": "gufo-2026-12-26-3b440f24-requests"
+    },
+    {
+      "kind": "decision",
+      "set": "standard",
+      "id": "routing",
+      "title": "Which team should answer?",
+      "input": "Since this morning the app closes as soon as I open my calendar. I reinstalled it twice and restarted the phone, but it still crashes.",
+      "questions": {
+        "team": {
+          "type": "choice",
+          "instructions": "Which team should handle this message?",
+          "criteria": {
+            "billing": "Charges, invoices and refunds",
+            "technical": "Bugs, crashes and outages",
+            "sales": "Prices and new contracts"
+          }
+        }
+      },
+      "expected": {
+        "team": "technical"
+      },
+      "answers": {
+        "team": {
+          "type": "choice",
+          "probabilities": {
+            "billing": 0.0005069600696448208,
+            "technical": 0.9988921768252407,
+            "sales": 0.0006008631051144987
+          },
+          "choice": "technical",
+          "confidence": 0.9983382652378608
+        }
+      },
+      "run": "gufo-2026-12-26-3b440f24-requests"
+    },
+    {
+      "kind": "decision",
+      "set": "standard",
+      "id": "urgency",
+      "title": "How urgent is it?",
+      "input": "The cold room stopped cooling an hour ago and all the vaccines for tomorrow's clinic are inside. We need somebody here now.",
+      "questions": {
+        "urgency": {
+          "type": "score",
+          "instructions": "How urgent is this message?",
+          "criteria": [
+            "It can wait",
+            "This week",
+            "Today",
+            "Right now"
+          ]
+        }
+      },
+      "expected": {
+        "urgency": 3
+      },
+      "answers": {
+        "urgency": {
+          "type": "score",
+          "probabilities": {
+            "0": 0.0005379765650863928,
+            "1": 0.0011488997099517798,
+            "2": 0.01926573373256256,
+            "3": 0.9790473899923993
+          },
+          "legend": {
+            "0": "It can wait",
+            "1": "This week",
+            "2": "Today",
+            "3": "Right now"
+          },
+          "score": 2.9768225371522745,
+          "confidence": 0.9768225371522747
+        }
+      },
+      "run": "gufo-2026-12-26-3b440f24-requests"
+    },
+    {
+      "kind": "decision",
+      "set": "standard",
+      "id": "voice",
+      "title": "What is in the recording?",
+      "media": "Ten seconds of one person reading English aloud.",
+      "input": "A caller left this recording.",
+      "questions": {
+        "speech": {
+          "type": "noul",
+          "instructions": "Does a person speak in the recording?"
+        },
+        "language": {
+          "type": "choice",
+          "instructions": "Which language is spoken?",
+          "criteria": {
+            "english": "English",
+            "german": "German",
+            "italian": "Italian"
+          }
+        }
+      },
+      "expected": {
+        "speech": true,
+        "language": "english"
+      },
+      "unsupported": "The model takes text and pictures.",
+      "run": "gufo-2026-12-26-3b440f24-requests"
+    }
+  ]
+}
